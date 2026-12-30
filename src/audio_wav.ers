@@ -1,0 +1,138 @@
+// Pure ErisScript PCM audio / RIFF WAVE (16-bit LE) codec and procedural SFX generators.
+
+import { toU8 } from "std:bytes";
+import { floorInt } from "./ttf.ers";
+
+function pushU16LE(out: uint8[], v: int): void {
+  out.push(toU8(v & 255));
+  out.push(toU8((v >> 8) & 255));
+}
+
+function pushU32LE(out: uint8[], v: int): void {
+  out.push(toU8(v & 255));
+  out.push(toU8((v >> 8) & 255));
+  out.push(toU8((v >> 16) & 255));
+  out.push(toU8((v >> 24) & 255));
+}
+
+function readU16LE(d: uint8[], off: int): int {
+  return (d[off] + 0) | ((d[off + 1] + 0) << 8);
+}
+
+function readI16LE(d: uint8[], off: int): int {
+  const v = readU16LE(d, off);
+  return v >= 32768 ? v - 65536 : v;
+}
+
+function readU32LE(d: uint8[], off: int): int {
+  const v = (d[off] + 0) | ((d[off + 1] + 0) << 8) | ((d[off + 2] + 0) << 16) | ((d[off + 3] + 0) << 24);
+  return v & 4294967295;
+}
+
+export function encodeWav16(pcm: float64[], sampleRate: int, channels: int): uint8[] {
+  const ch = channels > 0 ? channels : 1;
+  const sr = sampleRate > 0 ? sampleRate : 44100;
+  const dataBytes = pcm.length * 2;
+  const out: uint8[] = [];
+  // "RIFF"
+  out.push(toU8(82)); out.push(toU8(73)); out.push(toU8(70)); out.push(toU8(70));
+  pushU32LE(out, 36 + dataBytes);
+  // "WAVE"
+  out.push(toU8(87)); out.push(toU8(65)); out.push(toU8(86)); out.push(toU8(69));
+  // "fmt "
+  out.push(toU8(102)); out.push(toU8(109)); out.push(toU8(116)); out.push(toU8(32));
+  pushU32LE(out, 16);
+  pushU16LE(out, 1); // PCM
+  pushU16LE(out, ch);
+  pushU32LE(out, sr);
+  pushU32LE(out, sr * ch * 2);
+  pushU16LE(out, ch * 2);
+  pushU16LE(out, 16);
+  // "data"
+  out.push(toU8(100)); out.push(toU8(97)); out.push(toU8(116)); out.push(toU8(97));
+  pushU32LE(out, dataBytes);
+  for (let i = 0; i < pcm.length; i++) {
+    let s = pcm[i];
+    if (s < -1.0) { s = -1.0; }
+    if (s > 1.0) { s = 1.0; }
+    const iv = floorInt(s * 32767.0 + (s >= 0.0 ? 0.5 : -0.5));
+    pushU16LE(out, iv & 65535);
+  }
+  return out;
+}
+
+export function decodeWav16(bytes: uint8[]): [float64[], int, int] {
+  const pcm: float64[] = [];
+  if (bytes.length < 44) { return [pcm, 44100, 1]; }
+  const channels = readU16LE(bytes, 22);
+  const sampleRate = readU32LE(bytes, 24);
+  let off = 12;
+  while (off + 8 <= bytes.length) {
+    const c0 = bytes[off] + 0;
+    const c1 = bytes[off + 1] + 0;
+    const c2 = bytes[off + 2] + 0;
+    const c3 = bytes[off + 3] + 0;
+    const sz = readU32LE(bytes, off + 4);
+    if (c0 === 100 && c1 === 97 && c2 === 116 && c3 === 97) {
+      const start = off + 8;
+      const count = sz / 2;
+      for (let i = 0; i < count && start + i * 2 + 1 < bytes.length; i++) {
+        pcm.push(readI16LE(bytes, start + i * 2) / 32767.0);
+      }
+      break;
+    }
+    off = off + 8 + sz;
+  }
+  return [pcm, sampleRate, channels];
+}
+
+// waveKind: 0 = sine, 1 = square, 2 = saw
+export function synthTone(freq: float64, durationSec: float64, sampleRate: int, waveKind: int): float64[] {
+  const sr = sampleRate > 0 ? sampleRate : 44100;
+  const n = floorInt(durationSec * sr * 1.0);
+  const out: float64[] = [];
+  for (let i = 0; i < n; i++) {
+    const t = (i * 1.0) / (sr * 1.0);
+    const phase = (t * freq) - floorInt(t * freq) * 1.0;
+    let s = 0.0;
+    if (waveKind === 1) {
+      s = phase < 0.5 ? 0.5 : -0.5;
+    } else if (waveKind === 2) {
+      s = phase * 2.0 - 1.0;
+    } else {
+      s = Math.sin(phase * 2.0 * Math.PI);
+    }
+    out.push(s * 0.5);
+  }
+  return out;
+}
+
+export function synthLaser(sampleRate: int): float64[] {
+  const sr = sampleRate > 0 ? sampleRate : 44100;
+  const n = floorInt(0.14 * sr * 1.0);
+  const out: float64[] = [];
+  let phase = 0.0;
+  for (let i = 0; i < n; i++) {
+    const u = (i * 1.0) / (n * 1.0);
+    const freq = 980.0 * (1.0 - u) + 210.0 * u;
+    phase = phase + (freq / (sr * 1.0)) * 2.0 * Math.PI;
+    const env = (1.0 - u) * (1.0 - u);
+    out.push(Math.sin(phase) * env * 0.45);
+  }
+  return out;
+}
+
+export function synthExplosion(sampleRate: int): float64[] {
+  const sr = sampleRate > 0 ? sampleRate : 44100;
+  const n = floorInt(0.28 * sr * 1.0);
+  const out: float64[] = [];
+  let seed = 1337;
+  for (let i = 0; i < n; i++) {
+    seed = (seed * 1103515245 + 12345) & 2147483647;
+    const noise = ((seed & 65535) / 32767.5) - 1.0;
+    const u = (i * 1.0) / (n * 1.0);
+    const env = (1.0 - u) * (1.0 - u);
+    out.push(noise * env * 0.5);
+  }
+  return out;
+}

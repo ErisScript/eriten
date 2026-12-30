@@ -1,0 +1,120 @@
+// Pure ErisScript PNG encoder (CRC32 + Adler32 + zlib stored deflate blocks).
+// Adapted from ErisScript examples/wgpu_ui_app.ers.
+
+import { writeFileBytes } from "std:fs";
+import { toU8 } from "std:bytes";
+
+function pushU32BE(out: uint8[], v: int): void {
+  out.push(toU8((v >> 24) & 255));
+  out.push(toU8((v >> 16) & 255));
+  out.push(toU8((v >> 8) & 255));
+  out.push(toU8(v & 255));
+}
+
+function makeCrcTable(): int[] {
+  const tbl: int[] = [];
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      if ((c & 1) !== 0) {
+        c = 3988292384 ^ ((c >> 1) & 2147483647);
+      } else {
+        c = (c >> 1) & 2147483647;
+      }
+    }
+    tbl.push(c);
+  }
+  return tbl;
+}
+
+function crc32(tbl: int[], data: uint8[], start: int, len: int): int {
+  let c = 4294967295;
+  for (let i = 0; i < len; i++) {
+    const b = data[start + i] + 0;
+    const idx = (c ^ b) & 255;
+    c = tbl[idx] ^ ((c >> 8) & 16777215);
+  }
+  return (c ^ 4294967295) & 4294967295;
+}
+
+function pushChunk(png: uint8[], tbl: int[], t0: int, t1: int, t2: int, t3: int, payload: uint8[]): void {
+  pushU32BE(png, payload.length);
+  const typeStart = png.length;
+  png.push(toU8(t0));
+  png.push(toU8(t1));
+  png.push(toU8(t2));
+  png.push(toU8(t3));
+  for (let i = 0; i < payload.length; i++) {
+    png.push(payload[i]);
+  }
+  const crc = crc32(tbl, png, typeStart, 4 + payload.length);
+  pushU32BE(png, crc);
+}
+
+export function writePngRgba(path: string, width: int, height: int, rgba: uint8[]): void {
+  const rowBytes = width * 4;
+  const expected = rowBytes * height;
+  if (width <= 0 || height <= 0 || rgba.length < expected) {
+    throw new Error("writePngRgba: invalid image dimensions or buffer length");
+  }
+
+  const rawLen = height * (1 + rowBytes);
+  const zdata: uint8[] = [];
+  // zlib header (deflate, 32K window, fastest)
+  zdata.push(toU8(120));
+  zdata.push(toU8(1));
+
+  let s1 = 1;
+  let s2 = 0;
+  const raw: uint8[] = [];
+  for (let y = 0; y < height; y++) {
+    raw.push(toU8(0));
+    s1 = s1 % 65521;
+    s2 = (s2 + s1) % 65521;
+    const rowBase = y * rowBytes;
+    for (let x = 0; x < rowBytes; x++) {
+      const byteVal = rgba[rowBase + x];
+      const b = byteVal + 0;
+      raw.push(byteVal);
+      s1 = (s1 + b) % 65521;
+      s2 = (s2 + s1) % 65521;
+    }
+  }
+
+  let offset = 0;
+  const maxBlock = 65535;
+  while (offset < rawLen) {
+    let blen = rawLen - offset;
+    if (blen > maxBlock) { blen = maxBlock; }
+    const isFinal = (offset + blen) >= rawLen ? 1 : 0;
+    zdata.push(toU8(isFinal));
+    zdata.push(toU8(blen & 255));
+    zdata.push(toU8((blen >> 8) & 255));
+    const nlen = blen ^ 65535;
+    zdata.push(toU8(nlen & 255));
+    zdata.push(toU8((nlen >> 8) & 255));
+    for (let i = 0; i < blen; i++) {
+      zdata.push(raw[offset + i]);
+    }
+    offset += blen;
+  }
+
+  const adler = ((s2 << 16) | s1) & 4294967295;
+  pushU32BE(zdata, adler);
+
+  const tbl = makeCrcTable();
+  const png: uint8[] = [137, 80, 78, 71, 13, 10, 26, 10];
+  const ihdr: uint8[] = [];
+  pushU32BE(ihdr, width);
+  pushU32BE(ihdr, height);
+  ihdr.push(toU8(8)); // bit depth
+  ihdr.push(toU8(6)); // RGBA
+  ihdr.push(toU8(0)); // compression
+  ihdr.push(toU8(0)); // filter
+  ihdr.push(toU8(0)); // interlace
+  pushChunk(png, tbl, 73, 72, 68, 82, ihdr); // IHDR
+  pushChunk(png, tbl, 73, 68, 65, 84, zdata); // IDAT
+  const iend: uint8[] = [];
+  pushChunk(png, tbl, 73, 69, 78, 68, iend); // IEND
+  writeFileBytes(path, png);
+}

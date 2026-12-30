@@ -1,0 +1,425 @@
+// Eriten v0.1.0 showcase demo — uses the FULL Ebiten v2 feature suite on top of eris-wgpu (WebGPU):
+//   - Custom WGSL Shader backdrop (animated deep-space nebula + horizon glow)
+//   - Vertex-colored DrawTriangles (perspective grid deck glow & laser beams)
+//   - VectorPath (Bezier swept starfighter, thruster cones, targeting reticle arcs)
+//   - ColorM.rotateHue (5 enemy drones rendered from 1 vector sprite with distinct GPU hue shifts!)
+//   - BLEND_LIGHTER additive thruster & impact bloom
+//   - text/v2 TrueType Anti-Aliased Fonts (Bold / Sans / Mono — NO pixelated 5x7 bitmap text!)
+//   - AudioContext + procedural generateLaserSfx mixing
+//   - Game interface + deterministic stepGame + keyboard input simulation + pure PNG export
+
+import { args } from "std:process";
+import {
+  ERITEN_VERSION,
+  BLEND_SOURCE_OVER, BLEND_LIGHTER,
+  FILTER_LINEAR,
+  LINE_CAP_ROUND, LINE_JOIN_ROUND,
+  ALIGN_START, ALIGN_CENTER, ALIGN_END,
+  KEY_RIGHT, KEY_SPACE,
+  Color, rgba, rgb, colorHex,
+  ColorM, DrawImageOptions, DrawImageWithColorMOptions,
+  Vertex, DrawTrianglesOptions,
+  Shader, newShader, DrawRectShaderOptions,
+  StrokeOptions, VectorPath, fillPath, strokePath,
+  drawRoundedRect, drawFilledCircle, strokeCircle, drawLine,
+  GoTextFace, newGoTextFace, loadDefaultBoldFont, loadDefaultSansFont, loadDefaultMonoFont,
+  TextDrawOptions, textDraw,
+  AudioContext, newAudioContext, generateLaserSfx,
+  Image, newImage,
+  Game, stepGame,
+  initGraphics, shutdownGraphics, adapterInfo,
+  setWindowSize, setTPS,
+  setKeyState, isKeyPressed, isKeyJustPressed,
+} from "../src/lib.ers";
+
+const W: int = 800;
+const H: int = 500;
+
+function makeBackdropShader(): Shader {
+  const wgsl =
+    "fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {\n" +
+    "  let t = su.u[0].x;\n" +
+    "  var col = mix(vec3<f32>(0.024, 0.036, 0.086), vec3<f32>(0.068, 0.038, 0.132), clamp(uv.y * 1.15, 0.0, 1.0));\n" +
+    "  let d1 = distance(uv, vec2<f32>(0.76 + sin(t * 0.4) * 0.03, 0.34));\n" +
+    "  col = col + vec3<f32>(0.42, 0.07, 0.20) * exp(-d1 * d1 * 7.5);\n" +
+    "  let d2 = distance(uv, vec2<f32>(0.24, 0.62 + cos(t * 0.3) * 0.02));\n" +
+    "  col = col + vec3<f32>(0.06, 0.22, 0.44) * exp(-d2 * d2 * 6.5);\n" +
+    "  let d3 = distance(uv, vec2<f32>(0.58, 0.68));\n" +
+    "  col = col + vec3<f32>(0.22, 0.09, 0.38) * exp(-d3 * d3 * 10.0);\n" +
+    "  let horizon = exp(-pow((uv.y - 0.79) * 18.0, 2.0));\n" +
+    "  col = col + vec3<f32>(0.36, 0.10, 0.28) * horizon * 0.55;\n" +
+    "  return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);\n" +
+    "}\n";
+  return newShader(wgsl);
+}
+
+function makeGlowSprite(): Image {
+  const g = newImage(64, 64);
+  g.clear();
+  for (let y = 0; y < 64; y++) {
+    for (let x = 0; x < 64; x++) {
+      const dx = (x - 31.5) / 31.5;
+      const dy = (y - 31.5) / 31.5;
+      const d = Math.sqrt(dx * dx + dy * dy);
+      if (d < 1.0) {
+        const fall = (1.0 - d) * (1.0 - d);
+        const target = fall * 255.0;
+        let a = 0;
+        while (a < 255 && (a + 1) * 1.0 <= target) { a = a + 1; }
+        g.set(x, y, rgba(255, 255, 255, a));
+      }
+    }
+  }
+  return g;
+}
+
+function makeDroneSprite(): Image {
+  // Single vector-rendered enemy drone (recolored 5 ways via ColorM.rotateHue!)
+  const img = newImage(96, 96);
+  img.clear();
+  const cx = 48.0;
+  const cy = 48.0;
+
+  // Outer hexagonal shield ring
+  const ring = new VectorPath();
+  for (let i = 0; i < 6; i++) {
+    const a = (i * Math.PI) / 3.0;
+    const px = cx + Math.cos(a) * 34.0;
+    const py = cy + Math.sin(a) * 34.0;
+    if (i === 0) { ring.moveTo(px, py); } else { ring.lineTo(px, py); }
+  }
+  ring.close();
+  fillPath(img, ring, rgba(40, 20, 62, 235), true);
+  const st = new StrokeOptions();
+  st.width = 4.5;
+  st.lineJoin = LINE_JOIN_ROUND;
+  strokePath(img, ring, st, rgb(244, 63, 94), true);
+
+  // Inner angled blades
+  for (let i = 0; i < 3; i++) {
+    const a = (i * 2.0 * Math.PI) / 3.0 + 0.35;
+    const blade = new VectorPath();
+    blade.moveTo(cx + Math.cos(a) * 14.0, cy + Math.sin(a) * 14.0);
+    blade.lineTo(cx + Math.cos(a + 0.25) * 28.0, cy + Math.sin(a + 0.25) * 28.0);
+    blade.lineTo(cx + Math.cos(a - 0.25) * 28.0, cy + Math.sin(a - 0.25) * 28.0);
+    blade.close();
+    fillPath(img, blade, rgb(251, 113, 133), true);
+  }
+
+  drawFilledCircle(img, cx, cy, 13.0, rgb(244, 63, 94));
+  drawFilledCircle(img, cx, cy, 7.0, rgb(254, 240, 138));
+  return img;
+}
+
+class ArcadeDemo implements Game {
+  backdrop: Shader;
+  glowSpr: Image;
+  droneSpr: Image;
+  audioCtx: AudioContext;
+  laserSfx: float64[];
+  fontTitle: GoTextFace;
+  fontBody: GoTextFace;
+  fontSmall: GoTextFace;
+  fontMono: GoTextFace;
+  tick: int = 0;
+  playerX: float64 = 112.0;
+  playerY: float64 = 258.0;
+  score: int = 4280;
+  shots: int = 0;
+  adapter: string = "";
+
+  constructor(
+    backdrop: Shader, glowSpr: Image, droneSpr: Image,
+    audioCtx: AudioContext,
+    fontTitle: GoTextFace, fontBody: GoTextFace, fontSmall: GoTextFace, fontMono: GoTextFace,
+    adapter: string
+  ) {
+    this.backdrop = backdrop;
+    this.glowSpr = glowSpr;
+    this.droneSpr = droneSpr;
+    this.audioCtx = audioCtx;
+    this.laserSfx = generateLaserSfx(44100);
+    this.fontTitle = fontTitle;
+    this.fontBody = fontBody;
+    this.fontSmall = fontSmall;
+    this.fontMono = fontMono;
+    this.adapter = adapter;
+  }
+
+  update(): bool {
+    this.tick = this.tick + 1;
+    if (isKeyPressed(KEY_RIGHT)) {
+      this.playerX = this.playerX + 1.85;
+    }
+    this.playerY = 256.0 + Math.sin(this.tick * 0.08) * 16.0;
+    if (isKeyJustPressed(KEY_SPACE) || this.tick === 36) {
+      this.shots = this.shots + 1;
+      this.score = this.score + 250;
+      const p = this.audioCtx.newPlayer(this.laserSfx);
+      p.setVolume(0.65);
+      p.play();
+    }
+    this.audioCtx.mixFrames(735); // ~1 frame at 44.1 kHz / 60 TPS
+    return true;
+  }
+
+  drawGlow(screen: Image, cx: float64, cy: float64, scale: float64, c: Color): void {
+    const opts = new DrawImageOptions();
+    opts.geoM.translate(-32.0, -32.0).scale(scale, scale).translate(cx, cy);
+    opts.colorScale.scaleWithColor(c);
+    opts.blendMode = BLEND_LIGHTER;
+    opts.filter = FILTER_LINEAR;
+    screen.drawImage(this.glowSpr, opts);
+  }
+
+  drawTextAA(screen: Image, s: string, face: GoTextFace, x: float64, y: float64, clr: Color, alignX: int, alignY: int): void {
+    const opts = new TextDrawOptions();
+    opts.geoM.translate(x, y);
+    opts.colorScale.scaleWithColor(clr);
+    opts.primaryAlign = alignX;
+    opts.secondaryAlign = alignY;
+    textDraw(screen, s, face, opts);
+  }
+
+  drawPlayerShip(screen: Image, px: float64, py: float64): void {
+    // Thruster gradient plumes via DrawTriangles (additive)
+    const plumes: Vertex[] = [
+      new Vertex(px - 22.0, py - 15.0, 0.0, 0.0, 1.0, 0.85, 0.25, 0.95),
+      new Vertex(px - 22.0, py - 5.0,  0.0, 0.0, 1.0, 0.65, 0.15, 0.95),
+      new Vertex(px - 68.0, py - 10.0, 0.0, 0.0, 0.96, 0.25, 0.37, 0.0),
+
+      new Vertex(px - 22.0, py + 5.0,  0.0, 0.0, 1.0, 0.85, 0.25, 0.95),
+      new Vertex(px - 22.0, py + 15.0, 0.0, 0.0, 1.0, 0.65, 0.15, 0.95),
+      new Vertex(px - 68.0, py + 10.0, 0.0, 0.0, 0.96, 0.25, 0.37, 0.0),
+    ];
+    const pOpts = new DrawTrianglesOptions();
+    pOpts.blendMode = BLEND_LIGHTER;
+    screen.drawTriangles(plumes, [0, 1, 2, 3, 4, 5], null, pOpts);
+    this.drawGlow(screen, px - 28.0, py - 10.0, 1.0, rgba(251, 191, 36, 175));
+    this.drawGlow(screen, px - 28.0, py + 10.0, 1.0, rgba(251, 191, 36, 175));
+
+    // Swept Bezier delta hull via VectorPath
+    const hull = new VectorPath();
+    hull.moveTo(px + 42.0, py);
+    hull.quadTo(px + 18.0, py - 8.0, px - 24.0, py - 32.0);
+    hull.lineTo(px - 16.0, py - 12.0);
+    hull.lineTo(px - 26.0, py);
+    hull.lineTo(px - 16.0, py + 12.0);
+    hull.lineTo(px - 24.0, py + 32.0);
+    hull.quadTo(px + 18.0, py + 8.0, px + 42.0, py);
+    hull.close();
+    fillPath(screen, hull, colorHex("#F1F5F9"), true);
+
+    const trim = new StrokeOptions();
+    trim.width = 2.6;
+    trim.lineCap = LINE_CAP_ROUND;
+    trim.lineJoin = LINE_JOIN_ROUND;
+    strokePath(screen, hull, trim, colorHex("#F43F5E"), true);
+
+    // Wing accent stripes
+    const wingTop = new VectorPath();
+    wingTop.moveTo(px + 2.0, py - 10.0).lineTo(px - 18.0, py - 24.0).lineTo(px - 13.0, py - 14.0).close();
+    fillPath(screen, wingTop, colorHex("#FB7185"), true);
+    const wingBot = new VectorPath();
+    wingBot.moveTo(px + 2.0, py + 10.0).lineTo(px - 18.0, py + 24.0).lineTo(px - 13.0, py + 14.0).close();
+    fillPath(screen, wingBot, colorHex("#FB7185"), true);
+
+    // Glowing cyan cockpit canopy
+    const canopy = new VectorPath();
+    canopy.moveTo(px + 20.0, py);
+    canopy.quadTo(px + 8.0, py - 7.5, px - 6.0, py - 5.0);
+    canopy.lineTo(px - 6.0, py + 5.0);
+    canopy.quadTo(px + 8.0, py + 7.5, px + 20.0, py);
+    canopy.close();
+    fillPath(screen, canopy, colorHex("#38BDF8"), true);
+    const cSt = new StrokeOptions();
+    cSt.width = 1.4;
+    strokePath(screen, canopy, cSt, colorHex("#E0F2FE"), true);
+  }
+
+  draw(screen: Image): void {
+    // 1. Custom WGSL shader deep-space nebula backdrop
+    const shOpts = new DrawRectShaderOptions();
+    shOpts.setUniformVec4(0, this.tick * 0.05, 0.0, 0.0, 0.0);
+    screen.drawRectShader(W, H, this.backdrop, shOpts);
+
+    // 2. Smooth gradient floor deck via vertex-colored DrawTriangles
+    const deckVerts: Vertex[] = [
+      new Vertex(0.0, 396.0, 0.0, 0.0, 0.14, 0.05, 0.22, 0.35),
+      new Vertex(W * 1.0, 396.0, 0.0, 0.0, 0.14, 0.05, 0.22, 0.35),
+      new Vertex(W * 1.0, H * 1.0, 0.0, 0.0, 0.03, 0.04, 0.10, 0.92),
+      new Vertex(0.0, H * 1.0, 0.0, 0.0, 0.03, 0.04, 0.10, 0.92),
+    ];
+    screen.drawTriangles(deckVerts, [0, 1, 2, 0, 2, 3], null, null);
+
+    for (let i = 0; i < 6; i++) {
+      const gy = 396.0 + i * i * 3.8;
+      drawLine(screen, 0.0, gy, W * 1.0, gy, 1.0, rgba(244, 63, 94, 48 + i * 10));
+    }
+    for (let gx = -4; gx <= 12; gx++) {
+      const topX = W * 0.5 + (gx - 4) * 58.0;
+      const botX = W * 0.5 + (gx - 4) * 145.0;
+      drawLine(screen, topX, 396.0, botX, H * 1.0, 1.0, rgba(148, 163, 184, 58));
+    }
+
+    // 3. Parallax starfield
+    for (let i = 0; i < 72; i++) {
+      const sx = ((i * 197 + 31 - this.tick * (1 + (i % 3))) % W + W) % W;
+      const sy = 64 + ((i * 131 + 17) % 320);
+      const rad = (i % 7 === 0) ? 1.8 : ((i % 3 === 0) ? 1.2 : 0.8);
+      const sc = (i % 5 === 0)
+        ? rgba(251, 113, 133, 215)
+        : ((i % 4 === 0) ? rgba(125, 211, 252, 220) : rgba(226, 232, 240, 170));
+      drawFilledCircle(screen, sx * 1.0, sy * 1.0, rad, sc);
+    }
+
+    // 4. Twin additive laser beams (DrawTriangles ribbon + bright core)
+    const bx0 = this.playerX + 36.0;
+    const by0 = this.playerY;
+    const beamVerts: Vertex[] = [
+      new Vertex(bx0, by0 - 14.0, 0.0, 0.0, 0.96, 0.25, 0.37, 0.0),
+      new Vertex(555.0, by0 - 14.0, 0.0, 0.0, 0.96, 0.25, 0.37, 0.0),
+      new Vertex(555.0, by0 - 6.0, 0.0, 0.0, 1.0, 0.92, 0.95, 0.95),
+      new Vertex(bx0, by0 - 6.0, 0.0, 0.0, 1.0, 0.92, 0.95, 0.95),
+
+      new Vertex(bx0 + 16.0, by0 + 6.0, 0.0, 0.0, 0.22, 0.74, 0.97, 0.0),
+      new Vertex(615.0, by0 + 6.0, 0.0, 0.0, 0.22, 0.74, 0.97, 0.0),
+      new Vertex(615.0, by0 + 13.0, 0.0, 0.0, 0.88, 0.97, 1.0, 0.95),
+      new Vertex(bx0 + 16.0, by0 + 13.0, 0.0, 0.0, 0.88, 0.97, 1.0, 0.95),
+    ];
+    const bOpts = new DrawTrianglesOptions();
+    bOpts.blendMode = BLEND_LIGHTER;
+    screen.drawTriangles(beamVerts, [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7], null, bOpts);
+    drawLine(screen, bx0, by0 - 10.0, 555.0, by0 - 10.0, 2.2, rgba(255, 240, 245, 255));
+    drawLine(screen, bx0 + 16.0, by0 + 9.5, 615.0, by0 + 9.5, 2.0, rgba(224, 247, 255, 255));
+
+    // 5. Player starfighter (VectorPath + DrawTriangles)
+    this.drawPlayerShip(screen, this.playerX, this.playerY);
+
+    // 6. Enemy squadron — 1 vector sprite recolored 5 ways via ColorM.rotateHue!
+    const exPos: float64[] = [565.0, 650.0, 612.0, 718.0, 692.0];
+    const eyPos: float64[] = [252.0, 174.0, 336.0, 236.0, 324.0];
+    const eScale: float64[] = [0.82, 0.58, 0.62, 0.52, 0.50];
+    const eHues: float64[] = [0.0, 1.4, 2.6, 3.8, 5.0];
+    const glowColors: Color[] = [
+      rgba(251, 113, 133, 145),
+      rgba(251, 191, 36, 120),
+      rgba(52, 211, 153, 120),
+      rgba(56, 189, 248, 120),
+      rgba(192, 132, 252, 120),
+    ];
+
+    for (let i = 0; i < 5; i++) {
+      const bob = Math.sin(this.tick * 0.09 + i * 1.4) * 9.0;
+      const ex = exPos[i];
+      const ey = eyPos[i] + bob;
+      const es = eScale[i];
+      this.drawGlow(screen, ex, ey, es * 2.1, glowColors[i]);
+
+      const cm = new ColorM();
+      cm.rotateHue(eHues[i]);
+      const eOpts = new DrawImageWithColorMOptions();
+      eOpts.geoM.translate(-48.0, -48.0).scale(es, es).rotate(this.tick * 0.04 + i * 0.85).translate(ex, ey);
+      eOpts.blendMode = BLEND_SOURCE_OVER;
+      eOpts.filter = FILTER_LINEAR;
+      screen.drawImageWithColorM(this.droneSpr, cm, eOpts);
+
+      if (i === 0) {
+        // VectorPath segmented targeting reticle arcs
+        const rSt = new StrokeOptions();
+        rSt.width = 2.0;
+        rSt.lineCap = LINE_CAP_ROUND;
+        const arc1 = new VectorPath();
+        arc1.arc(ex, ey, 48.0, -0.45, 0.95, true);
+        strokePath(screen, arc1, rSt, rgba(251, 113, 133, 220), true);
+        const arc2 = new VectorPath();
+        arc2.arc(ex, ey, 48.0, 2.2, 3.6, true);
+        strokePath(screen, arc2, rSt, rgba(56, 189, 248, 220), true);
+        strokeCircle(screen, ex, ey, 58.0, 1.0, rgba(148, 163, 184, 95));
+      }
+    }
+
+    // Impact burst on lead drone
+    this.drawGlow(screen, 536.0, by0 - 10.0, 1.45, rgba(255, 225, 135, 225));
+    strokeCircle(screen, 536.0, by0 - 10.0, 18.0, 1.8, rgba(254, 240, 138, 215));
+
+    // 7. Top HUD glass card with crisp TrueType AA text/v2 typography
+    drawRoundedRect(screen, 16.0, 14.0, W - 32.0, 48.0, 12.0, rgba(15, 23, 42, 210), 1.5, rgba(100, 116, 139, 135));
+    drawFilledCircle(screen, 38.0, 38.0, 8.5, colorHex("#F43F5E"));
+    this.drawTextAA(screen, `Eriten v${ERITEN_VERSION}`, this.fontTitle, 56.0, 38.0, colorHex("#F8FAFC"), ALIGN_START, ALIGN_CENTER);
+    this.drawTextAA(screen, "Ebiten v2 Port  ·  eris-wgpu (WebGPU)  ·  text/v2 AA", this.fontBody, 206.0, 38.0, colorHex("#94A3B8"), ALIGN_START, ALIGN_CENTER);
+
+    drawRoundedRect(screen, W - 186.0, 23.0, 154.0, 30.0, 15.0, rgba(42, 22, 38, 235), 1.0, colorHex("#F43F5E"));
+    this.drawTextAA(screen, "60 TPS · WGPU", this.fontSmall, W - 109.0, 38.0, colorHex("#FB7185"), ALIGN_CENTER, ALIGN_CENTER);
+
+    // 8. Bottom telemetry card (100% text/v2 TrueType AA!)
+    drawRoundedRect(screen, 16.0, H - 76.0, W - 32.0, 60.0, 12.0, rgba(15, 23, 42, 216), 1.5, rgba(100, 116, 139, 125));
+
+    this.drawTextAA(screen, `SCORE ${this.score}`, this.fontTitle, 32.0, H - 54.0, colorHex("#F8FAFC"), ALIGN_START, ALIGN_CENTER);
+    this.drawTextAA(screen, `TICK ${this.tick}  ·  SHOTS ${this.shots}  ·  COLORM · VECTOR · SHADER · AUDIO`, this.fontSmall, 32.0, H - 30.0, colorHex("#94A3B8"), ALIGN_START, ALIGN_CENTER);
+
+    // Shield progress bar
+    this.drawTextAA(screen, "SHIELD", this.fontSmall, 388.0, H - 57.0, colorHex("#60A5FA"), ALIGN_START, ALIGN_CENTER);
+    drawRoundedRect(screen, 388.0, H - 42.0, 146.0, 14.0, 7.0, rgba(15, 23, 42, 255), 1.0, rgba(71, 85, 105, 210));
+    drawRoundedRect(screen, 390.0, H - 40.0, 120.0, 10.0, 5.0, colorHex("#38BDF8"), 0.0, colorHex("#38BDF8"));
+
+    // Right-aligned WebGPU adapter string in crisp Mono TrueType
+    this.drawTextAA(screen, "WEBGPU ADAPTER", this.fontSmall, W - 32.0, H - 57.0, colorHex("#34D399"), ALIGN_END, ALIGN_CENTER);
+    this.drawTextAA(screen, this.adapter, this.fontMono, W - 32.0, H - 34.0, colorHex("#CBD5E1"), ALIGN_END, ALIGN_CENTER);
+
+    // Subtle outer rose frame
+    drawRoundedRect(screen, 1.5, 1.5, W - 3.0, H - 3.0, 10.0, rgba(0, 0, 0, 0), 1.5, rgba(244, 63, 94, 72));
+  }
+
+  layout(outsideWidth: int, outsideHeight: int): [int, int] {
+    return [W, H];
+  }
+}
+
+function main(): void {
+  const outPath = args.length > 0 ? args[0] : "docs/images/eriten_wgpu_demo.png";
+  initGraphics();
+  setWindowSize(W, H);
+  setTPS(60);
+  const adapter = adapterInfo();
+  console.log("wgpu_adapter:", adapter);
+
+  const boldSrc = loadDefaultBoldFont();
+  const sansSrc = loadDefaultSansFont();
+  const monoSrc = loadDefaultMonoFont();
+
+  const fontTitle = newGoTextFace(boldSrc, 20.0);
+  const fontBody = newGoTextFace(sansSrc, 13.0);
+  const fontSmall = newGoTextFace(sansSrc, 11.5);
+  const fontMono = newGoTextFace(monoSrc, 11.0);
+
+  const backdrop = makeBackdropShader();
+  const glowSpr = makeGlowSprite();
+  const droneSpr = makeDroneSprite();
+  const audioCtx = newAudioContext(44100);
+  const screen = newImage(W, H);
+  const game = new ArcadeDemo(backdrop, glowSpr, droneSpr, audioCtx, fontTitle, fontBody, fontSmall, fontMono, adapter);
+
+  for (let i = 0; i < 60; i++) {
+    setKeyState(KEY_RIGHT, i < 55);
+    setKeyState(KEY_SPACE, i === 20 || i === 42);
+    stepGame(game, screen);
+  }
+  setKeyState(KEY_RIGHT, false);
+  setKeyState(KEY_SPACE, false);
+
+  screen.savePNG(outPath);
+  console.log("saved_demo_png:", outPath);
+
+  fontTitle.dispose();
+  fontBody.dispose();
+  fontSmall.dispose();
+  fontMono.dispose();
+  backdrop.dispose();
+  glowSpr.dispose();
+  droneSpr.dispose();
+  screen.dispose();
+  shutdownGraphics();
+}
+
+main();
