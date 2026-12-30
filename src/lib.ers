@@ -1,0 +1,2140 @@
+// Eriten — Full Ebiten v2-compatible 2D game engine for ErisScript.
+// Pure ErisScript (zero C code, zero unsafe blocks) powered by eris-wgpu (WebGPU).
+//
+// Subsystems included:
+//   - Core: Game, RunGameOptions, Image, SubImage, GeoM, ColorScale, Rect, Color,
+//           all 13 Blend modes, Filter, Address, DrawTriangles, Shader (WGSL)
+//   - colorm: 5x4 ColorM affine color matrix (rotateHue, changeHSV, invert, monochrome, sepia)
+//   - text/v2: Pure ErisScript TrueType (.ttf) GoTextFaceSource / GoTextFace with GPU AA glyph atlas
+//   - vector: VectorPath (moveTo, lineTo, quadTo, cubicTo, arc, close), fillPath, strokePath, SDF helpers
+//   - input / inpututil: Keyboard, Mouse, Wheel, Touch, Gamepad with edge/duration tracking
+//   - audio / audio/wav: AudioContext, AudioPlayer, 16-bit WAV encode/decode, procedural SFX
+//   - ebitenutil: debugPrint, debugPrintAt, debugPrintAtColor, saveImageAsPNG
+
+import { existsSync, readFileBytes } from "std:fs";
+import { toU8 } from "std:bytes";
+import { now, sleep } from "std:time";
+import { writePngRgba } from "./png.ers";
+import { TtfFont, RasterGlyph, floorInt, ceilInt } from "./ttf.ers";
+import {
+  TessMesh, TESS_CAP_BUTT, TESS_CAP_ROUND, TESS_CAP_SQUARE,
+  TESS_JOIN_MITER, TESS_JOIN_BEVEL, TESS_JOIN_ROUND,
+  tessellatePolygonFill, tessellatePolylineStroke,
+} from "./vector_tess.ers";
+import {
+  encodeWav16, decodeWav16, synthTone, synthLaser, synthExplosion,
+} from "./audio_wav.ers";
+import {
+  wgpuInit,
+  wgpuShutdown,
+  wgpuPrintAdapter,
+  wgpuAdapterInfo,
+  wgpuFlush,
+  wgpuColorMReset,
+  wgpuColorMSetRow,
+  wgpuTextureCreate,
+  wgpuTextureDestroy,
+  wgpuTextureWidth,
+  wgpuTextureHeight,
+  wgpuTextureClear,
+  wgpuTextureSetPixel,
+  wgpuTextureUpload,
+  wgpuTextureReadRgba,
+  wgpuDrawTexturedQuad,
+  wgpuDrawTexturedQuadColorM,
+  wgpuTriBegin,
+  wgpuTriVertex,
+  wgpuTriIndex,
+  wgpuTriDraw,
+  wgpuShaderCreate,
+  wgpuShaderDestroy,
+  wgpuShaderSetVec4,
+  wgpuDrawRectShader,
+  wgpuDrawTrianglesShader,
+  wgpuDrawRect,
+  wgpuDrawCircle,
+  wgpuDrawLine,
+  wgpuDrawText,
+} from "eris-wgpu";
+
+export const ERITEN_VERSION: string = "0.1.0";
+
+// --- All 13 Ebiten Blend modes ---
+export const BLEND_SOURCE_OVER: int = 0;
+export const BLEND_COPY: int = 1;
+export const BLEND_LIGHTER: int = 2;
+export const BLEND_CLEAR: int = 3;
+export const BLEND_DESTINATION_OVER: int = 4;
+export const BLEND_SOURCE_IN: int = 5;
+export const BLEND_DESTINATION_IN: int = 6;
+export const BLEND_SOURCE_OUT: int = 7;
+export const BLEND_DESTINATION_OUT: int = 8;
+export const BLEND_SOURCE_ATOP: int = 9;
+export const BLEND_DESTINATION_ATOP: int = 10;
+export const BLEND_XOR: int = 11;
+export const BLEND_MULTIPLY: int = 12;
+
+// --- Filters ---
+export const FILTER_NEAREST: int = 0;
+export const FILTER_LINEAR: int = 1;
+
+// --- Texture addressing modes ---
+export const ADDRESS_CLAMP_TO_ZERO: int = 0;
+export const ADDRESS_REPEAT: int = 1;
+export const ADDRESS_CLAMP_TO_EDGE: int = 2;
+
+// --- Fill rules ---
+export const FILL_RULE_NON_ZERO: int = 0;
+export const FILL_RULE_EVEN_ODD: int = 1;
+
+// --- Cursor modes & shapes ---
+export const CURSOR_MODE_VISIBLE: int = 0;
+export const CURSOR_MODE_HIDDEN: int = 1;
+export const CURSOR_MODE_CAPTURED: int = 2;
+
+export const CURSOR_SHAPE_DEFAULT: int = 0;
+export const CURSOR_SHAPE_TEXT: int = 1;
+export const CURSOR_SHAPE_CROSSHAIR: int = 2;
+export const CURSOR_SHAPE_POINTER: int = 3;
+export const CURSOR_SHAPE_EW_RESIZE: int = 4;
+export const CURSOR_SHAPE_NS_RESIZE: int = 5;
+
+// --- vector caps & joins ---
+export const LINE_CAP_BUTT: int = TESS_CAP_BUTT;
+export const LINE_CAP_ROUND: int = TESS_CAP_ROUND;
+export const LINE_CAP_SQUARE: int = TESS_CAP_SQUARE;
+
+export const LINE_JOIN_MITER: int = TESS_JOIN_MITER;
+export const LINE_JOIN_BEVEL: int = TESS_JOIN_BEVEL;
+export const LINE_JOIN_ROUND: int = TESS_JOIN_ROUND;
+
+// --- text/v2 alignment ---
+export const ALIGN_START: int = 0;
+export const ALIGN_CENTER: int = 1;
+export const ALIGN_END: int = 2;
+
+// --- Key codes ---
+export const KEY_UNKNOWN: int = 0;
+export const KEY_SPACE: int = 32;
+export const KEY_0: int = 48;
+export const KEY_1: int = 49;
+export const KEY_2: int = 50;
+export const KEY_3: int = 51;
+export const KEY_4: int = 52;
+export const KEY_5: int = 53;
+export const KEY_6: int = 54;
+export const KEY_7: int = 55;
+export const KEY_8: int = 56;
+export const KEY_9: int = 57;
+export const KEY_A: int = 65;
+export const KEY_B: int = 66;
+export const KEY_C: int = 67;
+export const KEY_D: int = 68;
+export const KEY_E: int = 69;
+export const KEY_F: int = 70;
+export const KEY_G: int = 71;
+export const KEY_H: int = 72;
+export const KEY_I: int = 73;
+export const KEY_J: int = 74;
+export const KEY_K: int = 75;
+export const KEY_L: int = 76;
+export const KEY_M: int = 77;
+export const KEY_N: int = 78;
+export const KEY_O: int = 79;
+export const KEY_P: int = 80;
+export const KEY_Q: int = 81;
+export const KEY_R: int = 82;
+export const KEY_S: int = 83;
+export const KEY_T: int = 84;
+export const KEY_U: int = 85;
+export const KEY_V: int = 86;
+export const KEY_W: int = 87;
+export const KEY_X: int = 88;
+export const KEY_Y: int = 89;
+export const KEY_Z: int = 90;
+export const KEY_TAB: int = 128;
+export const KEY_ENTER: int = 129;
+export const KEY_ESCAPE: int = 130;
+export const KEY_BACKSPACE: int = 131;
+export const KEY_LEFT: int = 132;
+export const KEY_RIGHT: int = 133;
+export const KEY_UP: int = 134;
+export const KEY_DOWN: int = 135;
+export const KEY_SHIFT: int = 136;
+export const KEY_CONTROL: int = 137;
+export const KEY_ALT: int = 138;
+
+const MAX_KEYS: int = 256;
+const MAX_MOUSE_BUTTONS: int = 8;
+const MAX_GAMEPADS: int = 4;
+const MAX_GAMEPAD_BUTTONS: int = 24;
+const MAX_GAMEPAD_AXES: int = 8;
+
+// Mouse buttons
+export const MOUSE_BUTTON_LEFT: int = 0;
+export const MOUSE_BUTTON_MIDDLE: int = 1;
+export const MOUSE_BUTTON_RIGHT: int = 2;
+
+// Gamepad standard buttons
+export const GAMEPAD_BUTTON_A: int = 0;
+export const GAMEPAD_BUTTON_B: int = 1;
+export const GAMEPAD_BUTTON_X: int = 2;
+export const GAMEPAD_BUTTON_Y: int = 3;
+export const GAMEPAD_BUTTON_LB: int = 4;
+export const GAMEPAD_BUTTON_RB: int = 5;
+export const GAMEPAD_BUTTON_LT: int = 6;
+export const GAMEPAD_BUTTON_RT: int = 7;
+export const GAMEPAD_BUTTON_BACK: int = 8;
+export const GAMEPAD_BUTTON_START: int = 9;
+
+// Global engine state
+let gWindowW: int = 640;
+let gWindowH: int = 480;
+let gWindowTitle: string = "Eriten Game";
+let gWindowResizable: bool = false;
+let gFullscreen: bool = false;
+let gVsync: bool = true;
+let gCursorMode: int = CURSOR_MODE_VISIBLE;
+let gCursorShape: int = CURSOR_SHAPE_DEFAULT;
+let gScreenClearedEveryFrame: bool = true;
+let gTargetTPS: int = 60;
+let gActualTPS: float64 = 60.0;
+let gActualFPS: float64 = 60.0;
+let gTickCount: int = 0;
+
+// Input state
+let gKeyDown: bool[] = [];
+let gKeyPrev: bool[] = [];
+let gKeyDur: int[] = [];
+let gInputChars: string = "";
+
+let gMouseDown: bool[] = [];
+let gMousePrev: bool[] = [];
+let gMouseDur: int[] = [];
+let gMouseX: int = 0;
+let gMouseY: int = 0;
+let gWheelX: float64 = 0.0;
+let gWheelY: float64 = 0.0;
+
+let gTouchIds: int[] = [];
+let gTouchXs: int[] = [];
+let gTouchYs: int[] = [];
+let gTouchDurs: int[] = [];
+let gTouchPrevIds: int[] = [];
+
+let gPadConnected: bool[] = [];
+let gPadAxes: float64[] = [];
+let gPadBtnDown: bool[] = [];
+let gPadBtnPrev: bool[] = [];
+
+function ensureInputInit(): void {
+  if (gKeyDown.length < MAX_KEYS) {
+    for (let i = gKeyDown.length; i < MAX_KEYS; i++) {
+      gKeyDown.push(false);
+      gKeyPrev.push(false);
+      gKeyDur.push(0);
+    }
+  }
+  if (gMouseDown.length < MAX_MOUSE_BUTTONS) {
+    for (let i = gMouseDown.length; i < MAX_MOUSE_BUTTONS; i++) {
+      gMouseDown.push(false);
+      gMousePrev.push(false);
+      gMouseDur.push(0);
+    }
+  }
+  if (gPadConnected.length < MAX_GAMEPADS) {
+    for (let i = gPadConnected.length; i < MAX_GAMEPADS; i++) {
+      gPadConnected.push(false);
+    }
+  }
+  if (gPadAxes.length < MAX_GAMEPADS * MAX_GAMEPAD_AXES) {
+    for (let i = gPadAxes.length; i < MAX_GAMEPADS * MAX_GAMEPAD_AXES; i++) {
+      gPadAxes.push(0.0);
+    }
+  }
+  if (gPadBtnDown.length < MAX_GAMEPADS * MAX_GAMEPAD_BUTTONS) {
+    for (let i = gPadBtnDown.length; i < MAX_GAMEPADS * MAX_GAMEPAD_BUTTONS; i++) {
+      gPadBtnDown.push(false);
+      gPadBtnPrev.push(false);
+    }
+  }
+}
+
+function clampByte(v: int): int {
+  if (v < 0) { return 0; }
+  if (v > 255) { return 255; }
+  return v;
+}
+
+function hexNibble(ch: int): int {
+  if (ch >= 48 && ch <= 57) { return ch - 48; }
+  if (ch >= 65 && ch <= 70) { return ch - 55; }
+  if (ch >= 97 && ch <= 102) { return ch - 87; }
+  return 0;
+}
+
+// --- Color ---
+export class Color {
+  r: int = 0;
+  g: int = 0;
+  b: int = 0;
+  a: int = 255;
+
+  constructor(r: int, g: int, b: int, a: int) {
+    this.r = clampByte(r);
+    this.g = clampByte(g);
+    this.b = clampByte(b);
+    this.a = clampByte(a);
+  }
+
+  rf(): float64 { return this.r / 255.0; }
+  gf(): float64 { return this.g / 255.0; }
+  bf(): float64 { return this.b / 255.0; }
+  af(): float64 { return this.a / 255.0; }
+
+  withAlpha(a: int): Color {
+    return new Color(this.r, this.g, this.b, a);
+  }
+}
+
+export function rgba(r: int, g: int, b: int, a: int): Color {
+  return new Color(r, g, b, a);
+}
+
+export function rgb(r: int, g: int, b: int): Color {
+  return new Color(r, g, b, 255);
+}
+
+export function colorHex(hex: string): Color {
+  let start = 0;
+  if (hex.startsWith("#")) { start = 1; }
+  if (hex.length - start >= 8) {
+    const r = hexNibble(hex.codePointAt(start) ?? 0) * 16 + hexNibble(hex.codePointAt(start + 1) ?? 0);
+    const g = hexNibble(hex.codePointAt(start + 2) ?? 0) * 16 + hexNibble(hex.codePointAt(start + 3) ?? 0);
+    const b = hexNibble(hex.codePointAt(start + 4) ?? 0) * 16 + hexNibble(hex.codePointAt(start + 5) ?? 0);
+    const a = hexNibble(hex.codePointAt(start + 6) ?? 0) * 16 + hexNibble(hex.codePointAt(start + 7) ?? 0);
+    return new Color(r, g, b, a);
+  }
+  if (hex.length - start >= 6) {
+    const r = hexNibble(hex.codePointAt(start) ?? 0) * 16 + hexNibble(hex.codePointAt(start + 1) ?? 0);
+    const g = hexNibble(hex.codePointAt(start + 2) ?? 0) * 16 + hexNibble(hex.codePointAt(start + 3) ?? 0);
+    const b = hexNibble(hex.codePointAt(start + 4) ?? 0) * 16 + hexNibble(hex.codePointAt(start + 5) ?? 0);
+    return new Color(r, g, b, 255);
+  }
+  return new Color(0, 0, 0, 255);
+}
+
+// --- Rect ---
+export class Rect {
+  x: int = 0;
+  y: int = 0;
+  w: int = 0;
+  h: int = 0;
+
+  constructor(x: int, y: int, w: int, h: int) {
+    this.x = x;
+    this.y = y;
+    this.w = w;
+    this.h = h;
+  }
+
+  minX(): int { return this.x; }
+  minY(): int { return this.y; }
+  maxX(): int { return this.x + this.w; }
+  maxY(): int { return this.y + this.h; }
+  dx(): int { return this.w; }
+  dy(): int { return this.h; }
+  empty(): bool { return this.w <= 0 || this.h <= 0; }
+
+  overlaps(other: Rect): bool {
+    if (this.empty() || other.empty()) { return false; }
+    return this.x < other.maxX() && this.maxX() > other.x && this.y < other.maxY() && this.maxY() > other.y;
+  }
+}
+
+export function rect(x: int, y: int, w: int, h: int): Rect {
+  return new Rect(x, y, w, h);
+}
+
+// --- GeoM (2x3 affine matrix, Ebiten layout) ---
+export class GeoM {
+  m00: float64 = 1.0;
+  m01: float64 = 0.0;
+  m02: float64 = 0.0;
+  m10: float64 = 0.0;
+  m11: float64 = 1.0;
+  m12: float64 = 0.0;
+
+  reset(): GeoM {
+    this.m00 = 1.0; this.m01 = 0.0; this.m02 = 0.0;
+    this.m10 = 0.0; this.m11 = 1.0; this.m12 = 0.0;
+    return this;
+  }
+
+  clone(): GeoM {
+    const g = new GeoM();
+    g.m00 = this.m00; g.m01 = this.m01; g.m02 = this.m02;
+    g.m10 = this.m10; g.m11 = this.m11; g.m12 = this.m12;
+    return g;
+  }
+
+  element(i: int, j: int): float64 {
+    if (i === 0) { return j === 0 ? this.m00 : (j === 1 ? this.m01 : this.m02); }
+    return j === 0 ? this.m10 : (j === 1 ? this.m11 : this.m12);
+  }
+
+  setElement(i: int, j: int, v: float64): GeoM {
+    if (i === 0) {
+      if (j === 0) { this.m00 = v; }
+      else if (j === 1) { this.m01 = v; }
+      else { this.m02 = v; }
+    } else {
+      if (j === 0) { this.m10 = v; }
+      else if (j === 1) { this.m11 = v; }
+      else { this.m12 = v; }
+    }
+    return this;
+  }
+
+  concat(other: GeoM): GeoM {
+    const n00 = other.m00 * this.m00 + other.m01 * this.m10;
+    const n01 = other.m00 * this.m01 + other.m01 * this.m11;
+    const n02 = other.m00 * this.m02 + other.m01 * this.m12 + other.m02;
+    const n10 = other.m10 * this.m00 + other.m11 * this.m10;
+    const n11 = other.m10 * this.m01 + other.m11 * this.m11;
+    const n12 = other.m10 * this.m02 + other.m11 * this.m12 + other.m12;
+    this.m00 = n00; this.m01 = n01; this.m02 = n02;
+    this.m10 = n10; this.m11 = n11; this.m12 = n12;
+    return this;
+  }
+
+  translate(tx: float64, ty: float64): GeoM {
+    this.m02 = this.m02 + tx;
+    this.m12 = this.m12 + ty;
+    return this;
+  }
+
+  scale(sx: float64, sy: float64): GeoM {
+    this.m00 = this.m00 * sx; this.m01 = this.m01 * sx; this.m02 = this.m02 * sx;
+    this.m10 = this.m10 * sy; this.m11 = this.m11 * sy; this.m12 = this.m12 * sy;
+    return this;
+  }
+
+  rotate(theta: float64): GeoM {
+    const c = Math.cos(theta);
+    const s = Math.sin(theta);
+    const n00 = c * this.m00 - s * this.m10;
+    const n01 = c * this.m01 - s * this.m11;
+    const n02 = c * this.m02 - s * this.m12;
+    const n10 = s * this.m00 + c * this.m10;
+    const n11 = s * this.m01 + c * this.m11;
+    const n12 = s * this.m02 + c * this.m12;
+    this.m00 = n00; this.m01 = n01; this.m02 = n02;
+    this.m10 = n10; this.m11 = n11; this.m12 = n12;
+    return this;
+  }
+
+  skew(sx: float64, sy: float64): GeoM {
+    const kx = Math.sin(sx) / Math.cos(sx);
+    const ky = Math.sin(sy) / Math.cos(sy);
+    const n00 = this.m00 + kx * this.m10;
+    const n01 = this.m01 + kx * this.m11;
+    const n02 = this.m02 + kx * this.m12;
+    const n10 = ky * this.m00 + this.m10;
+    const n11 = ky * this.m01 + this.m11;
+    const n12 = ky * this.m02 + this.m12;
+    this.m00 = n00; this.m01 = n01; this.m02 = n02;
+    this.m10 = n10; this.m11 = n11; this.m12 = n12;
+    return this;
+  }
+
+  invert(): bool {
+    const det = this.m00 * this.m11 - this.m01 * this.m10;
+    if (Math.abs(det) < 0.000000000001) { return false; }
+    const inv = 1.0 / det;
+    const n00 = this.m11 * inv;
+    const n01 = -this.m01 * inv;
+    const n10 = -this.m10 * inv;
+    const n11 = this.m00 * inv;
+    const n02 = -(n00 * this.m02 + n01 * this.m12);
+    const n12 = -(n10 * this.m02 + n11 * this.m12);
+    this.m00 = n00; this.m01 = n01; this.m02 = n02;
+    this.m10 = n10; this.m11 = n11; this.m12 = n12;
+    return true;
+  }
+
+  apply(x: float64, y: float64): [float64, float64] {
+    return [
+      this.m00 * x + this.m01 * y + this.m02,
+      this.m10 * x + this.m11 * y + this.m12,
+    ];
+  }
+}
+
+// --- ColorScale ---
+export class ColorScale {
+  r: float64 = 1.0;
+  g: float64 = 1.0;
+  b: float64 = 1.0;
+  a: float64 = 1.0;
+
+  reset(): ColorScale {
+    this.r = 1.0; this.g = 1.0; this.b = 1.0; this.a = 1.0;
+    return this;
+  }
+
+  clone(): ColorScale {
+    const c = new ColorScale();
+    c.r = this.r; c.g = this.g; c.b = this.b; c.a = this.a;
+    return c;
+  }
+
+  scale(r: float64, g: float64, b: float64, a: float64): ColorScale {
+    this.r = this.r * r; this.g = this.g * g; this.b = this.b * b; this.a = this.a * a;
+    return this;
+  }
+
+  scaleAlpha(a: float64): ColorScale {
+    this.a = this.a * a;
+    return this;
+  }
+
+  scaleWithColor(c: Color): ColorScale {
+    this.r = this.r * c.rf();
+    this.g = this.g * c.gf();
+    this.b = this.b * c.bf();
+    this.a = this.a * c.af();
+    return this;
+  }
+}
+
+// --- colorm: 5x4 ColorM affine matrix ---
+export class ColorM {
+  // 4 rows x 5 cols stored row-major (length 20)
+  m: float64[] = [
+    1.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 1.0, 0.0,
+  ];
+
+  reset(): ColorM {
+    this.m = [
+      1.0, 0.0, 0.0, 0.0, 0.0,
+      0.0, 1.0, 0.0, 0.0, 0.0,
+      0.0, 0.0, 1.0, 0.0, 0.0,
+      0.0, 0.0, 0.0, 1.0, 0.0,
+    ];
+    return this;
+  }
+
+  clone(): ColorM {
+    const out = new ColorM();
+    for (let i = 0; i < 20; i++) {
+      out.m[i] = this.m[i];
+    }
+    return out;
+  }
+
+  element(row: int, col: int): float64 {
+    if (row < 0 || row > 3 || col < 0 || col > 4) { return 0.0; }
+    return this.m[row * 5 + col];
+  }
+
+  setElement(row: int, col: int, v: float64): ColorM {
+    if (row < 0 || row > 3 || col < 0 || col > 4) { return this; }
+    this.m[row * 5 + col] = v;
+    return this;
+  }
+
+  // Multiplies `other * this` (applies `this` first, then `other`).
+  concat(other: ColorM): ColorM {
+    const res: float64[] = [];
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 5; c++) {
+        let sum = 0.0;
+        for (let k = 0; k < 4; k++) {
+          sum = sum + other.m[r * 5 + k] * this.m[k * 5 + c];
+        }
+        if (c === 4) {
+          sum = sum + other.m[r * 5 + 4];
+        }
+        res.push(sum);
+      }
+    }
+    this.m = res;
+    return this;
+  }
+
+  scale(r: float64, g: float64, b: float64, a: float64): ColorM {
+    const s = new ColorM();
+    s.setElement(0, 0, r);
+    s.setElement(1, 1, g);
+    s.setElement(2, 2, b);
+    s.setElement(3, 3, a);
+    return this.concat(s);
+  }
+
+  translate(r: float64, g: float64, b: float64, a: float64): ColorM {
+    const t = new ColorM();
+    t.setElement(0, 4, r);
+    t.setElement(1, 4, g);
+    t.setElement(2, 4, b);
+    t.setElement(3, 4, a);
+    return this.concat(t);
+  }
+
+  rotateHue(theta: float64): ColorM {
+    const c = Math.cos(theta);
+    const s = Math.sin(theta);
+    const h = new ColorM();
+    h.m = [
+      0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928, 0.0, 0.0,
+      0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283, 0.0, 0.0,
+      0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072, 0.0, 0.0,
+      0.0, 0.0, 0.0, 1.0, 0.0,
+    ];
+    return this.concat(h);
+  }
+
+  changeHSV(hueTheta: float64, saturationScale: float64, valueScale: float64): ColorM {
+    this.rotateHue(hueTheta);
+    const lumR = 0.2126;
+    const lumG = 0.7152;
+    const lumB = 0.0722;
+    const s = saturationScale;
+    const inv = 1.0 - s;
+    const sat = new ColorM();
+    sat.m = [
+      lumR * inv + s, lumG * inv,     lumB * inv,     0.0, 0.0,
+      lumR * inv,     lumG * inv + s, lumB * inv,     0.0, 0.0,
+      lumR * inv,     lumG * inv,     lumB * inv + s, 0.0, 0.0,
+      0.0, 0.0, 0.0, 1.0, 0.0,
+    ];
+    this.concat(sat);
+    return this.scale(valueScale, valueScale, valueScale, 1.0);
+  }
+
+  invert(): ColorM {
+    this.scale(-1.0, -1.0, -1.0, 1.0);
+    return this.translate(1.0, 1.0, 1.0, 0.0);
+  }
+
+  monochrome(): ColorM {
+    const mono = new ColorM();
+    mono.m = [
+      0.299, 0.587, 0.114, 0.0, 0.0,
+      0.299, 0.587, 0.114, 0.0, 0.0,
+      0.299, 0.587, 0.114, 0.0, 0.0,
+      0.0,   0.0,   0.0,   1.0, 0.0,
+    ];
+    return this.concat(mono);
+  }
+
+  sepia(): ColorM {
+    const sep = new ColorM();
+    sep.m = [
+      0.393, 0.769, 0.189, 0.0, 0.0,
+      0.349, 0.686, 0.168, 0.0, 0.0,
+      0.272, 0.534, 0.131, 0.0, 0.0,
+      0.0,   0.0,   0.0,   1.0, 0.0,
+    ];
+    return this.concat(sep);
+  }
+
+  apply(clr: Color): Color {
+    const r = clr.rf();
+    const g = clr.gf();
+    const b = clr.bf();
+    const a = clr.af();
+    const nr = this.m[0] * r + this.m[1] * g + this.m[2] * b + this.m[3] * a + this.m[4];
+    const ng = this.m[5] * r + this.m[6] * g + this.m[7] * b + this.m[8] * a + this.m[9];
+    const nb = this.m[10] * r + this.m[11] * g + this.m[12] * b + this.m[13] * a + this.m[14];
+    const na = this.m[15] * r + this.m[16] * g + this.m[17] * b + this.m[18] * a + this.m[19];
+    return new Color(
+      floorInt(nr * 255.0 + 0.5),
+      floorInt(ng * 255.0 + 0.5),
+      floorInt(nb * 255.0 + 0.5),
+      floorInt(na * 255.0 + 0.5)
+    );
+  }
+
+  uploadToGpu(): void {
+    wgpuColorMReset();
+    for (let r = 0; r < 4; r++) {
+      wgpuColorMSetRow(r, this.m[r * 5], this.m[r * 5 + 1], this.m[r * 5 + 2], this.m[r * 5 + 3], this.m[r * 5 + 4]);
+    }
+  }
+}
+
+// --- Vertex & Draw Options ---
+export class Vertex {
+  dstX: float64 = 0.0;
+  dstY: float64 = 0.0;
+  srcX: float64 = 0.0;
+  srcY: float64 = 0.0;
+  colorR: float64 = 1.0;
+  colorG: float64 = 1.0;
+  colorB: float64 = 1.0;
+  colorA: float64 = 1.0;
+
+  constructor(dstX: float64, dstY: float64, srcX: float64, srcY: float64, r: float64, g: float64, b: float64, a: float64) {
+    this.dstX = dstX; this.dstY = dstY;
+    this.srcX = srcX; this.srcY = srcY;
+    this.colorR = r; this.colorG = g; this.colorB = b; this.colorA = a;
+  }
+}
+
+export class DrawImageOptions {
+  geoM: GeoM = new GeoM();
+  colorScale: ColorScale = new ColorScale();
+  blendMode: int = BLEND_SOURCE_OVER;
+  filter: int = FILTER_NEAREST;
+}
+
+export class DrawImageWithColorMOptions {
+  geoM: GeoM = new GeoM();
+  blendMode: int = BLEND_SOURCE_OVER;
+  filter: int = FILTER_NEAREST;
+}
+
+export class DrawTrianglesOptions {
+  blendMode: int = BLEND_SOURCE_OVER;
+  filter: int = FILTER_NEAREST;
+  address: int = ADDRESS_CLAMP_TO_ZERO;
+  fillRule: int = FILL_RULE_NON_ZERO;
+  antiAlias: bool = true;
+}
+
+// --- Shader (WGSL) ---
+export class Shader {
+  id: int = -1;
+  disposed: bool = false;
+
+  constructor(id: int) {
+    this.id = id;
+  }
+
+  dispose(): void {
+    if (this.disposed) { return; }
+    wgpuShaderDestroy(this.id);
+    this.id = -1;
+    this.disposed = true;
+  }
+}
+
+export function newShader(wgslBody: string): Shader {
+  return new Shader(wgpuShaderCreate(wgslBody));
+}
+
+export class DrawRectShaderOptions {
+  geoM: GeoM = new GeoM();
+  blendMode: int = BLEND_SOURCE_OVER;
+  filter: int = FILTER_LINEAR;
+  images: Image[] = [];
+  uniforms: float64[] = [];
+
+  setUniformVec4(slot: int, x: float64, y: float64, z: float64, w: float64): DrawRectShaderOptions {
+    if (slot < 0 || slot >= 8) { return this; }
+    while (this.uniforms.length < 32) {
+      this.uniforms.push(0.0);
+    }
+    const base = slot * 4;
+    this.uniforms[base] = x;
+    this.uniforms[base + 1] = y;
+    this.uniforms[base + 2] = z;
+    this.uniforms[base + 3] = w;
+    return this;
+  }
+}
+
+export class DrawTrianglesShaderOptions {
+  blendMode: int = BLEND_SOURCE_OVER;
+  filter: int = FILTER_LINEAR;
+  images: Image[] = [];
+  uniforms: float64[] = [];
+
+  setUniformVec4(slot: int, x: float64, y: float64, z: float64, w: float64): DrawTrianglesShaderOptions {
+    if (slot < 0 || slot >= 8) { return this; }
+    while (this.uniforms.length < 32) {
+      this.uniforms.push(0.0);
+    }
+    const base = slot * 4;
+    this.uniforms[base] = x;
+    this.uniforms[base + 1] = y;
+    this.uniforms[base + 2] = z;
+    this.uniforms[base + 3] = w;
+    return this;
+  }
+}
+
+// --- RunGameOptions ---
+export class RunGameOptions {
+  screenTransparent: bool = false;
+  skipTaskbar: bool = false;
+  singleThread: bool = false;
+  initUnfocused: bool = false;
+  fpsMode: int = 0;
+}
+
+// --- Engine lifecycle & window controls ---
+export function initGraphics(): void {
+  wgpuInit();
+  ensureInputInit();
+}
+
+export function shutdownGraphics(): void {
+  wgpuShutdown();
+}
+
+export function printAdapter(): void {
+  wgpuPrintAdapter();
+}
+
+export function adapterInfo(): string {
+  return wgpuAdapterInfo();
+}
+
+export function setWindowSize(w: int, h: int): void {
+  if (w > 0) { gWindowW = w; }
+  if (h > 0) { gWindowH = h; }
+}
+
+export function windowSize(): [int, int] { return [gWindowW, gWindowH]; }
+export function setWindowTitle(title: string): void { gWindowTitle = title; }
+export function windowTitle(): string { return gWindowTitle; }
+export function setWindowResizable(v: bool): void { gWindowResizable = v; }
+export function isWindowResizable(): bool { return gWindowResizable; }
+export function setFullscreen(v: bool): void { gFullscreen = v; }
+export function isFullscreen(): bool { return gFullscreen; }
+export function setVsyncEnabled(v: bool): void { gVsync = v; }
+export function isVsyncEnabled(): bool { return gVsync; }
+export function setCursorMode(mode: int): void { gCursorMode = mode; }
+export function cursorMode(): int { return gCursorMode; }
+export function setCursorShape(shape: int): void { gCursorShape = shape; }
+export function cursorShape(): int { return gCursorShape; }
+export function deviceScaleFactor(): float64 { return 1.0; }
+export function setScreenClearedEveryFrame(v: bool): void { gScreenClearedEveryFrame = v; }
+export function isScreenClearedEveryFrame(): bool { return gScreenClearedEveryFrame; }
+export function setTPS(t: int): void { if (t > 0) { gTargetTPS = t; } }
+export function tps(): int { return gTargetTPS; }
+export function actualTPS(): float64 { return gActualTPS; }
+export function actualFPS(): float64 { return gActualFPS; }
+export function tickCount(): int { return gTickCount; }
+
+// --- Image ---
+export class Image {
+  id: int = -1;
+  w: int = 0;
+  h: int = 0;
+  srcX: int = 0;
+  srcY: int = 0;
+  isSub: bool = false;
+  disposed: bool = false;
+  parent: Image? = null;
+  cpuDirty: bool = false;
+  gpuDirty: bool = false;
+  cachedPixels: uint8[] = [];
+  hasCached: bool = false;
+
+  constructor(id: int, w: int, h: int) {
+    this.id = id;
+    this.w = w;
+    this.h = h;
+  }
+
+  rootImage(): Image {
+    const p = this.parent;
+    if (p !== null) { return p.rootImage(); }
+    return this;
+  }
+
+  width(): int { return this.w; }
+  height(): int { return this.h; }
+  bounds(): Rect { return new Rect(0, 0, this.w, this.h); }
+
+  syncUpload(): void {
+    const root = this.rootImage();
+    if (root.disposed || root.id <= 0) { return; }
+    if (root.cpuDirty) {
+      wgpuTextureUpload(root.id);
+      root.cpuDirty = false;
+      root.hasCached = false;
+    }
+  }
+
+  markGpuDirty(): void {
+    const root = this.rootImage();
+    root.gpuDirty = true;
+    root.hasCached = false;
+  }
+
+  clear(): void {
+    this.fill(new Color(0, 0, 0, 0));
+  }
+
+  fill(c: Color): void {
+    const root = this.rootImage();
+    if (root.disposed || root.id <= 0) { return; }
+    if (this.isSub) {
+      drawFilledRect(root, this.srcX * 1.0, this.srcY * 1.0, this.w * 1.0, this.h * 1.0, c);
+      return;
+    }
+    wgpuTextureClear(root.id, c.rf(), c.gf(), c.bf(), c.af());
+    root.cpuDirty = false;
+    root.gpuDirty = true;
+    root.hasCached = false;
+  }
+
+  set(x: int, y: int, c: Color): void {
+    if (x < 0 || y < 0 || x >= this.w || y >= this.h) { return; }
+    const root = this.rootImage();
+    if (root.disposed || root.id <= 0) { return; }
+    wgpuTextureSetPixel(root.id, this.srcX + x, this.srcY + y, c.r, c.g, c.b, c.a);
+    root.cpuDirty = true;
+    root.hasCached = false;
+  }
+
+  writePixels(pixels: uint8[]): void {
+    const root = this.rootImage();
+    if (root.disposed || root.id <= 0) { return; }
+    for (let y = 0; y < this.h; y++) {
+      for (let x = 0; x < this.w; x++) {
+        const idx = (y * this.w + x) * 4;
+        if (idx + 3 >= pixels.length) { break; }
+        wgpuTextureSetPixel(
+          root.id,
+          this.srcX + x,
+          this.srcY + y,
+          pixels[idx] + 0,
+          pixels[idx + 1] + 0,
+          pixels[idx + 2] + 0,
+          pixels[idx + 3] + 0
+        );
+      }
+    }
+    root.cpuDirty = true;
+    root.syncUpload();
+  }
+
+  readPixels(): uint8[] {
+    const root = this.rootImage();
+    if (root.disposed || root.id <= 0) { return []; }
+    if (root.cpuDirty) { root.syncUpload(); }
+    if (!root.hasCached || root.gpuDirty) {
+      root.cachedPixels = wgpuTextureReadRgba(root.id);
+      root.hasCached = true;
+      root.gpuDirty = false;
+    }
+    if (!this.isSub) { return root.cachedPixels; }
+    const sub: uint8[] = [];
+    const rw = root.w;
+    for (let row = 0; row < this.h; row++) {
+      const base = ((this.srcY + row) * rw + this.srcX) * 4;
+      for (let col = 0; col < this.w * 4; col++) {
+        sub.push(root.cachedPixels[base + col]);
+      }
+    }
+    return sub;
+  }
+
+  at(x: int, y: int): Color {
+    if (x < 0 || y < 0 || x >= this.w || y >= this.h) {
+      return new Color(0, 0, 0, 0);
+    }
+    const px = this.readPixels();
+    const idx = (y * this.w + x) * 4;
+    if (idx + 3 >= px.length) { return new Color(0, 0, 0, 0); }
+    return new Color(px[idx] + 0, px[idx + 1] + 0, px[idx + 2] + 0, px[idx + 3] + 0);
+  }
+
+  subImage(r: Rect): Image {
+    let sx = r.x; let sy = r.y; let sw = r.w; let sh = r.h;
+    if (sx < 0) { sw += sx; sx = 0; }
+    if (sy < 0) { sh += sy; sy = 0; }
+    if (sx + sw > this.w) { sw = this.w - sx; }
+    if (sy + sh > this.h) { sh = this.h - sy; }
+    if (sw < 0) { sw = 0; }
+    if (sh < 0) { sh = 0; }
+    const root = this.rootImage();
+    const sub = new Image(root.id, sw, sh);
+    sub.srcX = this.srcX + sx;
+    sub.srcY = this.srcY + sy;
+    sub.isSub = true;
+    sub.parent = root;
+    return sub;
+  }
+
+  drawImage(src: Image, opts: DrawImageOptions?): void {
+    const dstRoot = this.rootImage();
+    const srcRoot = src.rootImage();
+    if (dstRoot.disposed || srcRoot.disposed || dstRoot.id <= 0 || srcRoot.id <= 0) { return; }
+    if (src.w <= 0 || src.h <= 0) { return; }
+    dstRoot.syncUpload();
+    srcRoot.syncUpload();
+
+    const g = opts !== null ? opts.geoM : new GeoM();
+    const cs = opts !== null ? opts.colorScale : new ColorScale();
+    const blend = opts !== null ? opts.blendMode : BLEND_SOURCE_OVER;
+    const filter = opts !== null ? opts.filter : FILTER_NEAREST;
+
+    wgpuDrawTexturedQuad(
+      dstRoot.id, srcRoot.id,
+      src.srcX * 1.0, src.srcY * 1.0, src.w * 1.0, src.h * 1.0,
+      g.m00, g.m01, g.m02 + this.srcX * 1.0,
+      g.m10, g.m11, g.m12 + this.srcY * 1.0,
+      cs.r, cs.g, cs.b, cs.a,
+      blend, filter
+    );
+    dstRoot.markGpuDirty();
+  }
+
+  drawImageWithColorM(src: Image, cm: ColorM, opts: DrawImageWithColorMOptions?): void {
+    const dstRoot = this.rootImage();
+    const srcRoot = src.rootImage();
+    if (dstRoot.disposed || srcRoot.disposed || dstRoot.id <= 0 || srcRoot.id <= 0) { return; }
+    if (src.w <= 0 || src.h <= 0) { return; }
+    dstRoot.syncUpload();
+    srcRoot.syncUpload();
+
+    const g = opts !== null ? opts.geoM : new GeoM();
+    const blend = opts !== null ? opts.blendMode : BLEND_SOURCE_OVER;
+    const filter = opts !== null ? opts.filter : FILTER_NEAREST;
+
+    cm.uploadToGpu();
+    wgpuDrawTexturedQuadColorM(
+      dstRoot.id, srcRoot.id,
+      src.srcX * 1.0, src.srcY * 1.0, src.w * 1.0, src.h * 1.0,
+      g.m00, g.m01, g.m02 + this.srcX * 1.0,
+      g.m10, g.m11, g.m12 + this.srcY * 1.0,
+      blend, filter
+    );
+    wgpuColorMReset();
+    dstRoot.markGpuDirty();
+  }
+
+  drawTriangles(vertices: Vertex[], indices: int[], src: Image?, opts: DrawTrianglesOptions?): void {
+    const dstRoot = this.rootImage();
+    if (dstRoot.disposed || dstRoot.id <= 0 || vertices.length === 0 || indices.length === 0) { return; }
+    dstRoot.syncUpload();
+    let srcId = 0;
+    let sxOff = 0.0;
+    let syOff = 0.0;
+    if (src !== null) {
+      const sRoot = src.rootImage();
+      if (!sRoot.disposed && sRoot.id > 0) {
+        sRoot.syncUpload();
+        srcId = sRoot.id;
+        sxOff = src.srcX * 1.0;
+        syOff = src.srcY * 1.0;
+      }
+    }
+    const blend = opts !== null ? opts.blendMode : BLEND_SOURCE_OVER;
+    const filter = opts !== null ? opts.filter : FILTER_NEAREST;
+    const addr = opts !== null ? opts.address : ADDRESS_CLAMP_TO_ZERO;
+
+    wgpuTriBegin();
+    for (let i = 0; i < vertices.length; i++) {
+      const v = vertices[i];
+      wgpuTriVertex(
+        v.dstX + this.srcX * 1.0, v.dstY + this.srcY * 1.0,
+        v.srcX + sxOff, v.srcY + syOff,
+        v.colorR, v.colorG, v.colorB, v.colorA
+      );
+    }
+    for (let i = 0; i < indices.length; i++) {
+      wgpuTriIndex(indices[i]);
+    }
+    wgpuTriDraw(dstRoot.id, srcId, blend, filter, addr, false);
+    dstRoot.markGpuDirty();
+  }
+
+  drawTrianglesWithColorM(vertices: Vertex[], indices: int[], src: Image?, cm: ColorM, opts: DrawTrianglesOptions?): void {
+    const dstRoot = this.rootImage();
+    if (dstRoot.disposed || dstRoot.id <= 0 || vertices.length === 0 || indices.length === 0) { return; }
+    dstRoot.syncUpload();
+    let srcId = 0;
+    let sxOff = 0.0;
+    let syOff = 0.0;
+    if (src !== null) {
+      const sRoot = src.rootImage();
+      if (!sRoot.disposed && sRoot.id > 0) {
+        sRoot.syncUpload();
+        srcId = sRoot.id;
+        sxOff = src.srcX * 1.0;
+        syOff = src.srcY * 1.0;
+      }
+    }
+    const blend = opts !== null ? opts.blendMode : BLEND_SOURCE_OVER;
+    const filter = opts !== null ? opts.filter : FILTER_NEAREST;
+    const addr = opts !== null ? opts.address : ADDRESS_CLAMP_TO_ZERO;
+
+    cm.uploadToGpu();
+    wgpuTriBegin();
+    for (let i = 0; i < vertices.length; i++) {
+      const v = vertices[i];
+      wgpuTriVertex(
+        v.dstX + this.srcX * 1.0, v.dstY + this.srcY * 1.0,
+        v.srcX + sxOff, v.srcY + syOff,
+        v.colorR, v.colorG, v.colorB, v.colorA
+      );
+    }
+    for (let i = 0; i < indices.length; i++) {
+      wgpuTriIndex(indices[i]);
+    }
+    wgpuTriDraw(dstRoot.id, srcId, blend, filter, addr, true);
+    wgpuColorMReset();
+    dstRoot.markGpuDirty();
+  }
+
+  drawRectShader(width: int, height: int, shader: Shader, opts: DrawRectShaderOptions?): void {
+    const dstRoot = this.rootImage();
+    if (dstRoot.disposed || shader.disposed || dstRoot.id <= 0 || shader.id <= 0) { return; }
+    dstRoot.syncUpload();
+
+    const g = opts !== null ? opts.geoM : new GeoM();
+    const blend = opts !== null ? opts.blendMode : BLEND_SOURCE_OVER;
+    const filter = opts !== null ? opts.filter : FILTER_LINEAR;
+    let s0Id = 0;
+    let s1Id = 0;
+    if (opts !== null) {
+      if (opts.images.length > 0) {
+        const s0 = opts.images[0].rootImage();
+        if (!s0.disposed && s0.id > 0) { s0.syncUpload(); s0Id = s0.id; }
+      }
+      if (opts.images.length > 1) {
+        const s1 = opts.images[1].rootImage();
+        if (!s1.disposed && s1.id > 0) { s1.syncUpload(); s1Id = s1.id; }
+      }
+      for (let slot = 0; slot < 8; slot++) {
+        const b = slot * 4;
+        if (b + 3 < opts.uniforms.length) {
+          wgpuShaderSetVec4(shader.id, slot, opts.uniforms[b], opts.uniforms[b + 1], opts.uniforms[b + 2], opts.uniforms[b + 3]);
+        }
+      }
+    }
+    wgpuDrawRectShader(
+      dstRoot.id, shader.id,
+      width * 1.0, height * 1.0,
+      s0Id, s1Id,
+      g.m00, g.m01, g.m02 + this.srcX * 1.0,
+      g.m10, g.m11, g.m12 + this.srcY * 1.0,
+      blend, filter
+    );
+    dstRoot.markGpuDirty();
+  }
+
+  drawTrianglesShader(vertices: Vertex[], indices: int[], shader: Shader, opts: DrawTrianglesShaderOptions?): void {
+    const dstRoot = this.rootImage();
+    if (dstRoot.disposed || shader.disposed || dstRoot.id <= 0 || vertices.length === 0 || indices.length === 0) { return; }
+    dstRoot.syncUpload();
+
+    const blend = opts !== null ? opts.blendMode : BLEND_SOURCE_OVER;
+    const filter = opts !== null ? opts.filter : FILTER_LINEAR;
+    let s0Id = 0;
+    let s1Id = 0;
+    if (opts !== null) {
+      if (opts.images.length > 0) {
+        const s0 = opts.images[0].rootImage();
+        if (!s0.disposed && s0.id > 0) { s0.syncUpload(); s0Id = s0.id; }
+      }
+      if (opts.images.length > 1) {
+        const s1 = opts.images[1].rootImage();
+        if (!s1.disposed && s1.id > 0) { s1.syncUpload(); s1Id = s1.id; }
+      }
+      for (let slot = 0; slot < 8; slot++) {
+        const b = slot * 4;
+        if (b + 3 < opts.uniforms.length) {
+          wgpuShaderSetVec4(shader.id, slot, opts.uniforms[b], opts.uniforms[b + 1], opts.uniforms[b + 2], opts.uniforms[b + 3]);
+        }
+      }
+    }
+    wgpuTriBegin();
+    for (let i = 0; i < vertices.length; i++) {
+      const v = vertices[i];
+      wgpuTriVertex(
+        v.dstX + this.srcX * 1.0, v.dstY + this.srcY * 1.0,
+        v.srcX, v.srcY,
+        v.colorR, v.colorG, v.colorB, v.colorA
+      );
+    }
+    for (let i = 0; i < indices.length; i++) {
+      wgpuTriIndex(indices[i]);
+    }
+    wgpuDrawTrianglesShader(dstRoot.id, shader.id, s0Id, s1Id, blend, filter);
+    dstRoot.markGpuDirty();
+  }
+
+  savePNG(path: string): void {
+    writePngRgba(path, this.w, this.h, this.readPixels());
+  }
+
+  dispose(): void {
+    if (this.isSub || this.disposed) { return; }
+    if (this.id > 0) { wgpuTextureDestroy(this.id); }
+    this.id = -1;
+    this.disposed = true;
+    this.cachedPixels = [];
+    this.hasCached = false;
+  }
+}
+
+export function newImage(width: int, height: int): Image {
+  ensureInputInit();
+  const id = wgpuTextureCreate(width, height);
+  const aw = wgpuTextureWidth(id);
+  const ah = wgpuTextureHeight(id);
+  return new Image(id, aw > 0 ? aw : width, ah > 0 ? ah : height);
+}
+
+export function newImageFromRGBA(width: int, height: int, rgbaBytes: uint8[]): Image {
+  const img = newImage(width, height);
+  img.writePixels(rgbaBytes);
+  return img;
+}
+
+export function drawImageWithColorM(dst: Image, src: Image, cm: ColorM, opts: DrawImageWithColorMOptions?): void {
+  dst.drawImageWithColorM(src, cm, opts);
+}
+
+export function drawTrianglesWithColorM(dst: Image, vertices: Vertex[], indices: int[], src: Image?, cm: ColorM, opts: DrawTrianglesOptions?): void {
+  dst.drawTrianglesWithColorM(vertices, indices, src, cm, opts);
+}
+
+export function flush(): void {
+  wgpuFlush();
+}
+
+// --- vector: VectorPath tessellation + SDF helpers ---
+class SubPath {
+  xs: float64[] = [];
+  ys: float64[] = [];
+  closed: bool = false;
+}
+
+export class StrokeOptions {
+  width: float64 = 1.0;
+  lineCap: int = LINE_CAP_BUTT;
+  lineJoin: int = LINE_JOIN_MITER;
+  miterLimit: float64 = 4.0;
+}
+
+export class VectorPath {
+  subpaths: SubPath[] = [];
+  curX: float64 = 0.0;
+  curY: float64 = 0.0;
+
+  ensureSub(): SubPath {
+    if (this.subpaths.length === 0) {
+      const sp = new SubPath();
+      sp.xs.push(0.0);
+      sp.ys.push(0.0);
+      this.subpaths.push(sp);
+    }
+    return this.subpaths[this.subpaths.length - 1];
+  }
+
+  moveTo(x: float64, y: float64): VectorPath {
+    const sp = new SubPath();
+    sp.xs.push(x);
+    sp.ys.push(y);
+    this.subpaths.push(sp);
+    this.curX = x;
+    this.curY = y;
+    return this;
+  }
+
+  lineTo(x: float64, y: float64): VectorPath {
+    const sp = this.ensureSub();
+    sp.xs.push(x);
+    sp.ys.push(y);
+    this.curX = x;
+    this.curY = y;
+    return this;
+  }
+
+  quadTo(cx: float64, cy: float64, x1: float64, y1: float64): VectorPath {
+    const sp = this.ensureSub();
+    const x0 = this.curX;
+    const y0 = this.curY;
+    const steps = 12;
+    for (let i = 1; i <= steps; i++) {
+      const t = (i * 1.0) / (steps * 1.0);
+      const mt = 1.0 - t;
+      sp.xs.push(mt * mt * x0 + 2.0 * mt * t * cx + t * t * x1);
+      sp.ys.push(mt * mt * y0 + 2.0 * mt * t * cy + t * t * y1);
+    }
+    this.curX = x1;
+    this.curY = y1;
+    return this;
+  }
+
+  cubicTo(cx0: float64, cy0: float64, cx1: float64, cy1: float64, x1: float64, y1: float64): VectorPath {
+    const sp = this.ensureSub();
+    const x0 = this.curX;
+    const y0 = this.curY;
+    const steps = 16;
+    for (let i = 1; i <= steps; i++) {
+      const t = (i * 1.0) / (steps * 1.0);
+      const mt = 1.0 - t;
+      const a = mt * mt * mt;
+      const b = 3.0 * mt * mt * t;
+      const c = 3.0 * mt * t * t;
+      const d = t * t * t;
+      sp.xs.push(a * x0 + b * cx0 + c * cx1 + d * x1);
+      sp.ys.push(a * y0 + b * cy0 + c * cy1 + d * y1);
+    }
+    this.curX = x1;
+    this.curY = y1;
+    return this;
+  }
+
+  arc(cx: float64, cy: float64, radius: float64, startAngle: float64, endAngle: float64, clockwise: bool): VectorPath {
+    let delta = endAngle - startAngle;
+    if (clockwise && delta < 0.0) { delta = delta + Math.PI * 2.0; }
+    if (!clockwise && delta > 0.0) { delta = delta - Math.PI * 2.0; }
+    let steps = ceilInt(Math.abs(delta) * 16.0 / Math.PI);
+    if (steps < 8) { steps = 8; }
+    if (steps > 128) { steps = 128; }
+    for (let i = 0; i <= steps; i++) {
+      const ang = startAngle + delta * ((i * 1.0) / (steps * 1.0));
+      const px = cx + Math.cos(ang) * radius;
+      const py = cy + Math.sin(ang) * radius;
+      if (i === 0 && this.subpaths.length === 0) {
+        this.moveTo(px, py);
+      } else {
+        this.lineTo(px, py);
+      }
+    }
+    return this;
+  }
+
+  close(): VectorPath {
+    if (this.subpaths.length > 0) {
+      this.subpaths[this.subpaths.length - 1].closed = true;
+    }
+    return this;
+  }
+
+  appendVerticesAndIndicesForFilling(vertices: Vertex[], indices: int[]): void {
+    const mesh = new TessMesh();
+    for (let i = 0; i < this.subpaths.length; i++) {
+      tessellatePolygonFill(this.subpaths[i].xs, this.subpaths[i].ys, mesh);
+    }
+    const base = vertices.length;
+    for (let i = 0; i < mesh.xs.length; i++) {
+      vertices.push(new Vertex(mesh.xs[i], mesh.ys[i], 0.0, 0.0, 1.0, 1.0, 1.0, 1.0));
+    }
+    for (let i = 0; i < mesh.indices.length; i++) {
+      indices.push(base + mesh.indices[i]);
+    }
+  }
+
+  appendVerticesAndIndicesForStroke(vertices: Vertex[], indices: int[], opts: StrokeOptions?): void {
+    const w = opts !== null ? opts.width : 1.0;
+    const cap = opts !== null ? opts.lineCap : LINE_CAP_BUTT;
+    const join = opts !== null ? opts.lineJoin : LINE_JOIN_MITER;
+    const mesh = new TessMesh();
+    for (let i = 0; i < this.subpaths.length; i++) {
+      const sp = this.subpaths[i];
+      tessellatePolylineStroke(sp.xs, sp.ys, sp.closed, w, cap, join, mesh);
+    }
+    const base = vertices.length;
+    for (let i = 0; i < mesh.xs.length; i++) {
+      vertices.push(new Vertex(mesh.xs[i], mesh.ys[i], 0.0, 0.0, 1.0, 1.0, 1.0, 1.0));
+    }
+    for (let i = 0; i < mesh.indices.length; i++) {
+      indices.push(base + mesh.indices[i]);
+    }
+  }
+}
+
+export function fillPath(dst: Image, path: VectorPath, clr: Color, antiAlias: bool): void {
+  const verts: Vertex[] = [];
+  const inds: int[] = [];
+  path.appendVerticesAndIndicesForFilling(verts, inds);
+  if (inds.length === 0) { return; }
+  const cr = clr.rf(); const cg = clr.gf(); const cb = clr.bf(); const ca = clr.af();
+  for (let i = 0; i < verts.length; i++) {
+    verts[i].colorR = cr; verts[i].colorG = cg; verts[i].colorB = cb; verts[i].colorA = ca;
+  }
+  const opts = new DrawTrianglesOptions();
+  opts.antiAlias = antiAlias;
+  dst.drawTriangles(verts, inds, null, opts);
+}
+
+export function strokePath(dst: Image, path: VectorPath, strokeOpts: StrokeOptions?, clr: Color, antiAlias: bool): void {
+  const verts: Vertex[] = [];
+  const inds: int[] = [];
+  path.appendVerticesAndIndicesForStroke(verts, inds, strokeOpts);
+  if (inds.length === 0) { return; }
+  const cr = clr.rf(); const cg = clr.gf(); const cb = clr.bf(); const ca = clr.af();
+  for (let i = 0; i < verts.length; i++) {
+    verts[i].colorR = cr; verts[i].colorG = cg; verts[i].colorB = cb; verts[i].colorA = ca;
+  }
+  const opts = new DrawTrianglesOptions();
+  opts.antiAlias = antiAlias;
+  dst.drawTriangles(verts, inds, null, opts);
+}
+
+export function drawFilledRect(dst: Image, x: float64, y: float64, w: float64, h: float64, clr: Color): void {
+  drawRoundedRect(dst, x, y, w, h, 0.0, clr, 0.0, clr);
+}
+
+export function strokeRect(dst: Image, x: float64, y: float64, w: float64, h: float64, strokeWidth: float64, clr: Color): void {
+  drawRoundedRect(dst, x, y, w, h, 0.0, new Color(0, 0, 0, 0), strokeWidth, clr);
+}
+
+export function drawRoundedRect(
+  dst: Image,
+  x: float64, y: float64, w: float64, h: float64,
+  radius: float64,
+  fill: Color,
+  borderWidth: float64,
+  border: Color
+): void {
+  const root = dst.rootImage();
+  if (root.disposed || root.id <= 0) { return; }
+  root.syncUpload();
+  wgpuDrawRect(
+    root.id, x + dst.srcX * 1.0, y + dst.srcY * 1.0, w, h,
+    fill.rf(), fill.gf(), fill.bf(), fill.af(),
+    radius, borderWidth, border.rf(), border.gf(), border.bf(), border.af()
+  );
+  root.markGpuDirty();
+}
+
+export function drawFilledCircle(dst: Image, cx: float64, cy: float64, radius: float64, clr: Color): void {
+  const root = dst.rootImage();
+  if (root.disposed || root.id <= 0) { return; }
+  root.syncUpload();
+  wgpuDrawCircle(root.id, cx + dst.srcX * 1.0, cy + dst.srcY * 1.0, radius, clr.rf(), clr.gf(), clr.bf(), clr.af(), 0.0);
+  root.markGpuDirty();
+}
+
+export function strokeCircle(dst: Image, cx: float64, cy: float64, radius: float64, strokeWidth: float64, clr: Color): void {
+  const root = dst.rootImage();
+  if (root.disposed || root.id <= 0) { return; }
+  root.syncUpload();
+  wgpuDrawCircle(root.id, cx + dst.srcX * 1.0, cy + dst.srcY * 1.0, radius, clr.rf(), clr.gf(), clr.bf(), clr.af(), strokeWidth > 0.0 ? strokeWidth : 1.0);
+  root.markGpuDirty();
+}
+
+export function drawLine(dst: Image, x0: float64, y0: float64, x1: float64, y1: float64, width: float64, clr: Color): void {
+  const root = dst.rootImage();
+  if (root.disposed || root.id <= 0) { return; }
+  root.syncUpload();
+  wgpuDrawLine(root.id, x0 + dst.srcX * 1.0, y0 + dst.srcY * 1.0, x1 + dst.srcX * 1.0, y1 + dst.srcY * 1.0, width, clr.rf(), clr.gf(), clr.bf(), clr.af());
+  root.markGpuDirty();
+}
+
+// --- text/v2: TrueType Anti-Aliased Font Rendering with GPU Glyph Atlas ---
+export class FontMetrics {
+  hAscent: float64 = 0.0;
+  hDescent: float64 = 0.0;
+  hLineGap: float64 = 0.0;
+}
+
+class GlyphEntry {
+  ax: int = 0;
+  ay: int = 0;
+  aw: int = 0;
+  ah: int = 0;
+  bearingX: float64 = 0.0;
+  bearingY: float64 = 0.0;
+  advance: float64 = 0.0;
+  gid: int = 0;
+}
+
+export class GoTextFaceSource {
+  ttf: TtfFont;
+  valid: bool = false;
+
+  constructor(ttfBytes: uint8[]) {
+    this.ttf = new TtfFont(ttfBytes);
+    this.valid = this.ttf.valid;
+  }
+}
+
+export function newGoTextFaceSource(ttfBytes: uint8[]): GoTextFaceSource {
+  return new GoTextFaceSource(ttfBytes);
+}
+
+export function loadFontFile(path: string): GoTextFaceSource {
+  if (!existsSync(path)) {
+    throw new Error(`loadFontFile: font not found: ${path}`);
+  }
+  const bytes = readFileBytes(path);
+  const src = new GoTextFaceSource(bytes);
+  if (!src.valid) {
+    throw new Error(`loadFontFile: invalid TrueType font: ${path}`);
+  }
+  return src;
+}
+
+function tryLoadFirstFont(paths: string[]): GoTextFaceSource {
+  for (let i = 0; i < paths.length; i++) {
+    if (existsSync(paths[i])) {
+      const src = new GoTextFaceSource(readFileBytes(paths[i]));
+      if (src.valid) { return src; }
+    }
+  }
+  throw new Error("No suitable system TrueType font found");
+}
+
+export function loadDefaultSansFont(): GoTextFaceSource {
+  return tryLoadFirstFont([
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "C:/Windows/Fonts/segoeui.ttf",
+    "C:/Windows/Fonts/arial.ttf",
+  ]);
+}
+
+export function loadDefaultBoldFont(): GoTextFaceSource {
+  return tryLoadFirstFont([
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "C:/Windows/Fonts/segoeuib.ttf",
+    "C:/Windows/Fonts/arialbd.ttf",
+  ]);
+}
+
+export function loadDefaultMonoFont(): GoTextFaceSource {
+  return tryLoadFirstFont([
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeMono.ttf",
+    "/System/Library/Fonts/Menlo.ttc",
+    "C:/Windows/Fonts/consola.ttf",
+  ]);
+}
+
+export class GoTextFace {
+  source: GoTextFaceSource;
+  size: float64 = 16.0;
+  atlas: Image? = null;
+  atlasW: int = 1024;
+  atlasH: int = 512;
+  penX: int = 2;
+  penY: int = 2;
+  rowH: int = 0;
+  cache: Map<int, GlyphEntry> = new Map<int, GlyphEntry>();
+
+  constructor(source: GoTextFaceSource, size: float64) {
+    this.source = source;
+    this.size = size > 1.0 ? size : 12.0;
+  }
+
+  ensureAtlas(): Image {
+    const cur = this.atlas;
+    if (cur !== null && !cur.disposed) { return cur; }
+    const img = newImage(this.atlasW, this.atlasH);
+    img.clear();
+    this.atlas = img;
+    this.penX = 2;
+    this.penY = 2;
+    this.rowH = 0;
+    return img;
+  }
+
+  metrics(): FontMetrics {
+    const fm = new FontMetrics();
+    const ttf = this.source.ttf;
+    const sc = this.size / (ttf.unitsPerEm * 1.0);
+    fm.hAscent = ttf.ascent * sc;
+    fm.hDescent = -ttf.descent * sc;
+    fm.hLineGap = ttf.lineGap * sc;
+    return fm;
+  }
+
+  getGlyph(cp: int): GlyphEntry {
+    const hit = this.cache.get(cp);
+    if (hit !== null) { return hit; }
+
+    const rg: RasterGlyph = this.source.ttf.rasterizeGlyph(cp, this.size);
+    const e = new GlyphEntry();
+    e.bearingX = rg.bearingX;
+    e.bearingY = rg.bearingY;
+    e.advance = rg.advance;
+    e.gid = this.source.ttf.glyphIndex(cp);
+
+    if (rg.width > 0 && rg.height > 0) {
+      const atlas = this.ensureAtlas();
+      if (this.penX + rg.width + 2 >= this.atlasW) {
+        this.penX = 2;
+        this.penY = this.penY + this.rowH + 2;
+        this.rowH = 0;
+      }
+      if (this.penY + rg.height + 2 < this.atlasH) {
+        e.ax = this.penX;
+        e.ay = this.penY;
+        e.aw = rg.width;
+        e.ah = rg.height;
+        const root = atlas.rootImage();
+        for (let gy = 0; gy < rg.height; gy++) {
+          for (let gx = 0; gx < rg.width; gx++) {
+            const a = rg.alpha[gy * rg.width + gx] + 0;
+            if (a > 0) {
+              wgpuTextureSetPixel(root.id, e.ax + gx, e.ay + gy, 255, 255, 255, a);
+            }
+          }
+        }
+        root.cpuDirty = true;
+        this.penX = this.penX + rg.width + 2;
+        if (rg.height > this.rowH) { this.rowH = rg.height; }
+      }
+    }
+    this.cache.set(cp, e);
+    return e;
+  }
+
+  dispose(): void {
+    const cur = this.atlas;
+    if (cur !== null) { cur.dispose(); }
+    this.atlas = null;
+    this.cache = new Map<int, GlyphEntry>();
+  }
+}
+
+export function newGoTextFace(source: GoTextFaceSource, size: float64): GoTextFace {
+  return new GoTextFace(source, size);
+}
+
+export class TextDrawOptions {
+  geoM: GeoM = new GeoM();
+  colorScale: ColorScale = new ColorScale();
+  blendMode: int = BLEND_SOURCE_OVER;
+  filter: int = FILTER_LINEAR;
+  lineSpacing: float64 = 0.0;
+  primaryAlign: int = ALIGN_START;
+  secondaryAlign: int = ALIGN_START;
+}
+
+export function textAdvance(str: string, face: GoTextFace): float64 {
+  const sc = face.size / (face.source.ttf.unitsPerEm * 1.0);
+  let x = 0.0;
+  let prevGid = -1;
+  for (let i = 0; i < str.length; i++) {
+    const cp = str.codePointAt(i) ?? 0;
+    if (cp === 10) { break; }
+    const g = face.getGlyph(cp);
+    if (prevGid >= 0) {
+      x = x + face.source.ttf.kerningFont(prevGid, g.gid) * sc;
+    }
+    x = x + g.advance;
+    prevGid = g.gid;
+  }
+  return x;
+}
+
+export function textMeasure(str: string, face: GoTextFace, lineSpacing: float64): [float64, float64] {
+  const lines = str.split("\n");
+  const m = face.metrics();
+  const ls = lineSpacing > 0.0 ? lineSpacing : (m.hAscent + m.hDescent + m.hLineGap);
+  let maxW = 0.0;
+  for (let i = 0; i < lines.length; i++) {
+    const w = textAdvance(lines[i], face);
+    if (w > maxW) { maxW = w; }
+  }
+  const h = lines.length > 0 ? (m.hAscent + m.hDescent + (lines.length - 1) * ls) : 0.0;
+  return [maxW, h];
+}
+
+export function textDraw(dst: Image, str: string, face: GoTextFace, opts: TextDrawOptions?): void {
+  if (str.length === 0 || !face.source.valid) { return; }
+  const atlas = face.ensureAtlas();
+  const o = opts !== null ? opts : new TextDrawOptions();
+  const m = face.metrics();
+  const ls = o.lineSpacing > 0.0 ? o.lineSpacing : (m.hAscent + m.hDescent + m.hLineGap);
+  const sc = face.size / (face.source.ttf.unitsPerEm * 1.0);
+
+  const lines = str.split("\n");
+  // Pre-rasterize all glyphs so atlas uploads once
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li];
+    for (let i = 0; i < line.length; i++) {
+      face.getGlyph(line.codePointAt(i) ?? 0);
+    }
+  }
+  atlas.syncUpload();
+
+  const totalH = lines.length > 0 ? (m.hAscent + m.hDescent + (lines.length - 1) * ls) : 0.0;
+  let baseY = m.hAscent;
+  if (o.secondaryAlign === ALIGN_CENTER) {
+    baseY = m.hAscent - totalH * 0.5;
+  } else if (o.secondaryAlign === ALIGN_END) {
+    baseY = m.hAscent - totalH;
+  }
+
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li];
+    const lineW = textAdvance(line, face);
+    let penX = 0.0;
+    if (o.primaryAlign === ALIGN_CENTER) { penX = -lineW * 0.5; }
+    else if (o.primaryAlign === ALIGN_END) { penX = -lineW; }
+    const baselineY = baseY + li * ls;
+    let prevGid = -1;
+
+    for (let i = 0; i < line.length; i++) {
+      const cp = line.codePointAt(i) ?? 0;
+      const g = face.getGlyph(cp);
+      if (prevGid >= 0) {
+        penX = penX + face.source.ttf.kerningFont(prevGid, g.gid) * sc;
+      }
+      if (g.aw > 0 && g.ah > 0) {
+        const sub = atlas.subImage(new Rect(g.ax, g.ay, g.aw, g.ah));
+        const dOpts = new DrawImageOptions();
+        dOpts.geoM.translate(penX + g.bearingX, baselineY - g.bearingY).concat(o.geoM);
+        dOpts.colorScale = o.colorScale.clone();
+        dOpts.blendMode = o.blendMode;
+        dOpts.filter = o.filter;
+        dst.drawImage(sub, dOpts);
+      }
+      penX = penX + g.advance;
+      prevGid = g.gid;
+    }
+  }
+}
+
+// --- ebitenutil ---
+export function debugPrint(dst: Image, text: string): void {
+  debugPrintAtColor(dst, text, 6.0, 6.0, 1.5, new Color(248, 250, 252, 255));
+}
+
+export function debugPrintAt(dst: Image, text: string, x: float64, y: float64): void {
+  debugPrintAtColor(dst, text, x, y, 1.5, new Color(248, 250, 252, 255));
+}
+
+export function debugPrintAtColor(dst: Image, text: string, x: float64, y: float64, scale: float64, clr: Color): void {
+  const root = dst.rootImage();
+  if (root.disposed || root.id <= 0) { return; }
+  root.syncUpload();
+  wgpuDrawText(root.id, x + dst.srcX * 1.0, y + dst.srcY * 1.0, text, scale, clr.rf(), clr.gf(), clr.bf(), clr.af());
+  root.markGpuDirty();
+}
+
+export function saveImageAsPNG(img: Image, path: string): void {
+  img.savePNG(path);
+}
+
+// --- Input & inpututil ---
+export function setKeyState(key: int, pressed: bool): void {
+  ensureInputInit();
+  if (key < 0 || key >= MAX_KEYS) { return; }
+  const was = gKeyDown[key];
+  gKeyDown[key] = pressed;
+  if (pressed && !was) { gKeyDur[key] = 1; }
+  else if (!pressed) { gKeyDur[key] = 0; }
+}
+
+export function isKeyPressed(key: int): bool {
+  ensureInputInit();
+  return key >= 0 && key < MAX_KEYS ? gKeyDown[key] : false;
+}
+
+export function isKeyJustPressed(key: int): bool {
+  ensureInputInit();
+  return key >= 0 && key < MAX_KEYS ? (gKeyDown[key] && !gKeyPrev[key]) : false;
+}
+
+export function isKeyJustReleased(key: int): bool {
+  ensureInputInit();
+  return key >= 0 && key < MAX_KEYS ? (!gKeyDown[key] && gKeyPrev[key]) : false;
+}
+
+export function keyPressDuration(key: int): int {
+  ensureInputInit();
+  return key >= 0 && key < MAX_KEYS ? gKeyDur[key] : 0;
+}
+
+export function appendPressedKeys(out: int[]): int[] {
+  ensureInputInit();
+  for (let i = 0; i < MAX_KEYS; i++) {
+    if (gKeyDown[i]) { out.push(i); }
+  }
+  return out;
+}
+
+export function appendJustPressedKeys(out: int[]): int[] {
+  ensureInputInit();
+  for (let i = 0; i < MAX_KEYS; i++) {
+    if (gKeyDown[i] && !gKeyPrev[i]) { out.push(i); }
+  }
+  return out;
+}
+
+export function appendJustReleasedKeys(out: int[]): int[] {
+  ensureInputInit();
+  for (let i = 0; i < MAX_KEYS; i++) {
+    if (!gKeyDown[i] && gKeyPrev[i]) { out.push(i); }
+  }
+  return out;
+}
+
+export function pushInputChars(chars: string): void {
+  gInputChars = gInputChars + chars;
+}
+
+export function appendInputChars(out: string): string {
+  return out + gInputChars;
+}
+
+export function setMousePosition(x: int, y: int): void { gMouseX = x; gMouseY = y; }
+export function cursorPosition(): [int, int] { return [gMouseX, gMouseY]; }
+export function setWheel(dx: float64, dy: float64): void { gWheelX = dx; gWheelY = dy; }
+export function wheel(): [float64, float64] { return [gWheelX, gWheelY]; }
+
+export function setMouseButtonState(button: int, pressed: bool): void {
+  ensureInputInit();
+  if (button < 0 || button >= MAX_MOUSE_BUTTONS) { return; }
+  const was = gMouseDown[button];
+  gMouseDown[button] = pressed;
+  if (pressed && !was) { gMouseDur[button] = 1; }
+  else if (!pressed) { gMouseDur[button] = 0; }
+}
+
+export function isMouseButtonPressed(button: int): bool {
+  ensureInputInit();
+  return button >= 0 && button < MAX_MOUSE_BUTTONS ? gMouseDown[button] : false;
+}
+
+export function isMouseButtonJustPressed(button: int): bool {
+  ensureInputInit();
+  return button >= 0 && button < MAX_MOUSE_BUTTONS ? (gMouseDown[button] && !gMousePrev[button]) : false;
+}
+
+export function isMouseButtonJustReleased(button: int): bool {
+  ensureInputInit();
+  return button >= 0 && button < MAX_MOUSE_BUTTONS ? (!gMouseDown[button] && gMousePrev[button]) : false;
+}
+
+export function mouseButtonPressDuration(button: int): int {
+  ensureInputInit();
+  return button >= 0 && button < MAX_MOUSE_BUTTONS ? gMouseDur[button] : 0;
+}
+
+// Touch
+function findTouchIdx(id: int): int {
+  for (let i = 0; i < gTouchIds.length; i++) {
+    if (gTouchIds[i] === id) { return i; }
+  }
+  return -1;
+}
+
+function hasPrevTouch(id: int): bool {
+  for (let i = 0; i < gTouchPrevIds.length; i++) {
+    if (gTouchPrevIds[i] === id) { return true; }
+  }
+  return false;
+}
+
+export function setTouchState(id: int, active: bool, x: int, y: int): void {
+  const idx = findTouchIdx(id);
+  if (active) {
+    if (idx >= 0) {
+      gTouchXs[idx] = x; gTouchYs[idx] = y;
+    } else {
+      gTouchIds.push(id); gTouchXs.push(x); gTouchYs.push(y); gTouchDurs.push(1);
+    }
+  } else if (idx >= 0) {
+    const ni: int[] = []; const nx: int[] = []; const ny: int[] = []; const nd: int[] = [];
+    for (let i = 0; i < gTouchIds.length; i++) {
+      if (i !== idx) { ni.push(gTouchIds[i]); nx.push(gTouchXs[i]); ny.push(gTouchYs[i]); nd.push(gTouchDurs[i]); }
+    }
+    gTouchIds = ni; gTouchXs = nx; gTouchYs = ny; gTouchDurs = nd;
+  }
+}
+
+export function appendTouchIDs(out: int[]): int[] {
+  for (let i = 0; i < gTouchIds.length; i++) { out.push(gTouchIds[i]); }
+  return out;
+}
+
+export function touchPosition(id: int): [int, int] {
+  const idx = findTouchIdx(id);
+  return idx >= 0 ? [gTouchXs[idx], gTouchYs[idx]] : [0, 0];
+}
+
+export function isTouchJustPressed(id: int): bool {
+  return findTouchIdx(id) >= 0 && !hasPrevTouch(id);
+}
+
+export function isTouchJustReleased(id: int): bool {
+  return findTouchIdx(id) < 0 && hasPrevTouch(id);
+}
+
+export function touchDuration(id: int): int {
+  const idx = findTouchIdx(id);
+  return idx >= 0 ? gTouchDurs[idx] : 0;
+}
+
+// Gamepad
+export function setGamepadConnected(id: int, connected: bool): void {
+  ensureInputInit();
+  if (id >= 0 && id < MAX_GAMEPADS) { gPadConnected[id] = connected; }
+}
+
+export function appendGamepadIDs(out: int[]): int[] {
+  ensureInputInit();
+  for (let i = 0; i < MAX_GAMEPADS; i++) {
+    if (gPadConnected[i]) { out.push(i); }
+  }
+  return out;
+}
+
+export function gamepadAxisCount(id: int): int {
+  ensureInputInit();
+  return (id >= 0 && id < MAX_GAMEPADS && gPadConnected[id]) ? MAX_GAMEPAD_AXES : 0;
+}
+
+export function setGamepadAxis(id: int, axis: int, value: float64): void {
+  ensureInputInit();
+  if (id >= 0 && id < MAX_GAMEPADS && axis >= 0 && axis < MAX_GAMEPAD_AXES) {
+    gPadConnected[id] = true;
+    gPadAxes[id * MAX_GAMEPAD_AXES + axis] = value;
+  }
+}
+
+export function gamepadAxisValue(id: int, axis: int): float64 {
+  ensureInputInit();
+  if (id >= 0 && id < MAX_GAMEPADS && axis >= 0 && axis < MAX_GAMEPAD_AXES) {
+    return gPadAxes[id * MAX_GAMEPAD_AXES + axis];
+  }
+  return 0.0;
+}
+
+export function setGamepadButtonState(id: int, button: int, pressed: bool): void {
+  ensureInputInit();
+  if (id >= 0 && id < MAX_GAMEPADS && button >= 0 && button < MAX_GAMEPAD_BUTTONS) {
+    gPadConnected[id] = true;
+    gPadBtnDown[id * MAX_GAMEPAD_BUTTONS + button] = pressed;
+  }
+}
+
+export function isGamepadButtonPressed(id: int, button: int): bool {
+  ensureInputInit();
+  if (id >= 0 && id < MAX_GAMEPADS && button >= 0 && button < MAX_GAMEPAD_BUTTONS) {
+    return gPadBtnDown[id * MAX_GAMEPAD_BUTTONS + button];
+  }
+  return false;
+}
+
+export function isGamepadButtonJustPressed(id: int, button: int): bool {
+  ensureInputInit();
+  if (id >= 0 && id < MAX_GAMEPADS && button >= 0 && button < MAX_GAMEPAD_BUTTONS) {
+    const idx = id * MAX_GAMEPAD_BUTTONS + button;
+    return gPadBtnDown[idx] && !gPadBtnPrev[idx];
+  }
+  return false;
+}
+
+export function advanceInputFrame(): void {
+  ensureInputInit();
+  for (let i = 0; i < MAX_KEYS; i++) {
+    gKeyPrev[i] = gKeyDown[i];
+    gKeyDur[i] = gKeyDown[i] ? (gKeyDur[i] + 1) : 0;
+  }
+  for (let i = 0; i < MAX_MOUSE_BUTTONS; i++) {
+    gMousePrev[i] = gMouseDown[i];
+    gMouseDur[i] = gMouseDown[i] ? (gMouseDur[i] + 1) : 0;
+  }
+  for (let i = 0; i < gPadBtnDown.length; i++) {
+    gPadBtnPrev[i] = gPadBtnDown[i];
+  }
+  const prevT: int[] = [];
+  for (let i = 0; i < gTouchIds.length; i++) {
+    prevT.push(gTouchIds[i]);
+    gTouchDurs[i] = gTouchDurs[i] + 1;
+  }
+  gTouchPrevIds = prevT;
+  gInputChars = "";
+  gWheelX = 0.0;
+  gWheelY = 0.0;
+}
+
+// --- audio / audio/wav ---
+export class AudioPlayer {
+  pcm: float64[] = [];
+  sampleRate: int = 44100;
+  cursor: int = 0;
+  playing: bool = false;
+  looping: bool = false;
+  vol: float64 = 1.0;
+
+  constructor(pcm: float64[], sampleRate: int) {
+    this.pcm = pcm;
+    this.sampleRate = sampleRate > 0 ? sampleRate : 44100;
+  }
+
+  play(): void { this.playing = true; }
+  pause(): void { this.playing = false; }
+  rewind(): void { this.cursor = 0; }
+  seek(sampleOffset: int): void {
+    if (sampleOffset < 0) { this.cursor = 0; }
+    else if (sampleOffset > this.pcm.length) { this.cursor = this.pcm.length; }
+    else { this.cursor = sampleOffset; }
+  }
+  isPlaying(): bool { return this.playing; }
+  volume(): float64 { return this.vol; }
+  setVolume(v: float64): void { this.vol = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); }
+  setLoop(v: bool): void { this.looping = v; }
+  position(): int { return this.cursor; }
+  length(): int { return this.pcm.length; }
+}
+
+export class AudioContext {
+  sr: int = 44100;
+  players: AudioPlayer[] = [];
+
+  constructor(sampleRate: int) {
+    this.sr = sampleRate > 0 ? sampleRate : 44100;
+  }
+
+  sampleRate(): int { return this.sr; }
+
+  newPlayer(pcm: float64[]): AudioPlayer {
+    const p = new AudioPlayer(pcm, this.sr);
+    this.players.push(p);
+    return p;
+  }
+
+  mixFrames(count: int): float64[] {
+    const out: float64[] = [];
+    for (let i = 0; i < count; i++) {
+      let sum = 0.0;
+      for (let pi = 0; pi < this.players.length; pi++) {
+        const p = this.players[pi];
+        if (!p.playing) { continue; }
+        if (p.cursor >= p.pcm.length) {
+          if (p.looping && p.pcm.length > 0) {
+            p.cursor = 0;
+          } else {
+            p.playing = false;
+            continue;
+          }
+        }
+        sum = sum + p.pcm[p.cursor] * p.vol;
+        p.cursor = p.cursor + 1;
+      }
+      if (sum < -1.0) { sum = -1.0; }
+      if (sum > 1.0) { sum = 1.0; }
+      out.push(sum);
+    }
+    return out;
+  }
+}
+
+export function newAudioContext(sampleRate: int): AudioContext {
+  return new AudioContext(sampleRate);
+}
+
+export function encodeWav(pcm: float64[], sampleRate: int, channels: int): uint8[] {
+  return encodeWav16(pcm, sampleRate, channels);
+}
+
+export function decodeWav(bytes: uint8[]): [float64[], int, int] {
+  return decodeWav16(bytes);
+}
+
+export function generateTone(freq: float64, durationSec: float64, sampleRate: int, waveKind: int): float64[] {
+  return synthTone(freq, durationSec, sampleRate, waveKind);
+}
+
+export function generateLaserSfx(sampleRate: int): float64[] {
+  return synthLaser(sampleRate);
+}
+
+export function generateExplosionSfx(sampleRate: int): float64[] {
+  return synthExplosion(sampleRate);
+}
+
+// --- Game interface & loops ---
+export interface Game {
+  update(): bool;
+  draw(screen: Image): void;
+  layout(outsideWidth: int, outsideHeight: int): [int, int];
+}
+
+export function stepGame(game: Game, screen: Image): bool {
+  const cont = game.update();
+  advanceInputFrame();
+  gTickCount = gTickCount + 1;
+  if (gScreenClearedEveryFrame) {
+    screen.clear();
+  }
+  game.draw(screen);
+  flush();
+  return cont;
+}
+
+export function runGameHeadless(game: Game, ticks: int): Image {
+  initGraphics();
+  ensureInputInit();
+  const [lw, lh] = game.layout(gWindowW, gWindowH);
+  let sw = lw > 0 ? lw : gWindowW;
+  let sh = lh > 0 ? lh : gWindowH;
+  let screen = newImage(sw, sh);
+
+  const startMs = now();
+  let executed = 0;
+  for (let i = 0; i < ticks; i++) {
+    const [nlw, nlh] = game.layout(gWindowW, gWindowH);
+    if (nlw > 0 && nlh > 0 && (nlw !== sw || nlh !== sh)) {
+      screen.dispose();
+      sw = nlw;
+      sh = nlh;
+      screen = newImage(sw, sh);
+    }
+    const cont = stepGame(game, screen);
+    executed = executed + 1;
+    if (!cont) { break; }
+  }
+  const elapsed = now() - startMs;
+  if (elapsed > 0 && executed > 0) {
+    gActualTPS = (executed * 1000.0) / (elapsed * 1.0);
+    gActualFPS = gActualTPS;
+  } else {
+    gActualTPS = gTargetTPS * 1.0;
+    gActualFPS = gTargetTPS * 1.0;
+  }
+  return screen;
+}
+
+export function runGameWithOptions(game: Game, opts: RunGameOptions?): int {
+  initGraphics();
+  ensureInputInit();
+  const _unusedOpts = opts;
+  const frameMs = gTargetTPS > 0 ? (1000 / gTargetTPS) : 16;
+  const [lw, lh] = game.layout(gWindowW, gWindowH);
+  let sw = lw > 0 ? lw : gWindowW;
+  let sh = lh > 0 ? lh : gWindowH;
+  let screen = newImage(sw, sh);
+
+  let cont = true;
+  while (cont) {
+    const t0 = now();
+    const [nlw, nlh] = game.layout(gWindowW, gWindowH);
+    if (nlw > 0 && nlh > 0 && (nlw !== sw || nlh !== sh)) {
+      screen.dispose();
+      sw = nlw;
+      sh = nlh;
+      screen = newImage(sw, sh);
+    }
+    cont = stepGame(game, screen);
+    const dt = now() - t0;
+    if (cont && dt < frameMs) {
+      sleep(frameMs - dt);
+    }
+  }
+  screen.dispose();
+  return 0;
+}
+
+export function runGame(game: Game): int {
+  return runGameWithOptions(game, null);
+}

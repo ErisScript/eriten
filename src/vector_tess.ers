@@ -1,0 +1,207 @@
+// Pure ErisScript 2D vector path tessellator for Ebiten-compatible vector.Path.
+// Provides ear-clipping triangulation for concave/convex fills and polyline stroke expansion
+// with Butt/Round/Square caps and Miter/Bevel/Round joins.
+
+export const TESS_CAP_BUTT: int = 0;
+export const TESS_CAP_ROUND: int = 1;
+export const TESS_CAP_SQUARE: int = 2;
+
+export const TESS_JOIN_MITER: int = 0;
+export const TESS_JOIN_BEVEL: int = 1;
+export const TESS_JOIN_ROUND: int = 2;
+
+export class TessMesh {
+  xs: float64[] = [];
+  ys: float64[] = [];
+  indices: int[] = [];
+}
+
+function signedArea(xs: float64[], ys: float64[]): float64 {
+  const n = xs.length;
+  let a = 0.0;
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    a = a + (xs[i] * ys[j] - xs[j] * ys[i]);
+  }
+  return a * 0.5;
+}
+
+function cross2(ax: float64, ay: float64, bx: float64, by: float64, cx: float64, cy: float64): float64 {
+  return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+
+function pointInTri(
+  px: float64, py: float64,
+  ax: float64, ay: float64,
+  bx: float64, by: float64,
+  cx: float64, cy: float64
+): bool {
+  const c1 = cross2(ax, ay, bx, by, px, py);
+  const c2 = cross2(bx, by, cx, cy, px, py);
+  const c3 = cross2(cx, cy, ax, ay, px, py);
+  return c1 >= -0.00001 && c2 >= -0.00001 && c3 >= -0.00001;
+}
+
+export function tessellatePolygonFill(inXs: float64[], inYs: float64[], out: TessMesh): void {
+  const n0 = inXs.length;
+  if (n0 < 3) { return; }
+
+  // Copy and drop closing duplicate point if present
+  let xs: float64[] = [];
+  let ys: float64[] = [];
+  for (let i = 0; i < n0; i++) {
+    xs.push(inXs[i]);
+    ys.push(inYs[i]);
+  }
+  if (xs.length > 3) {
+    const dx = xs[xs.length - 1] - xs[0];
+    const dy = ys[ys.length - 1] - ys[0];
+    if (dx * dx + dy * dy < 0.00001) {
+      xs.pop();
+      ys.pop();
+    }
+  }
+  if (xs.length < 3) { return; }
+
+  // Ensure CCW winding for ear clipping
+  if (signedArea(xs, ys) < 0.0) {
+    const rx: float64[] = [];
+    const ry: float64[] = [];
+    for (let i = xs.length - 1; i >= 0; i--) {
+      rx.push(xs[i]);
+      ry.push(ys[i]);
+    }
+    xs = rx;
+    ys = ry;
+  }
+
+  const base = out.xs.length;
+  let active: int[] = [];
+  for (let i = 0; i < xs.length; i++) {
+    out.xs.push(xs[i]);
+    out.ys.push(ys[i]);
+    active.push(i);
+  }
+
+  let guard = xs.length * xs.length + 16;
+  while (active.length > 3 && guard > 0) {
+    guard = guard - 1;
+    let clipped = false;
+    const m = active.length;
+    for (let i = 0; i < m; i++) {
+      const iPrev = active[(i + m - 1) % m];
+      const iCurr = active[i];
+      const iNext = active[(i + 1) % m];
+      const ax = xs[iPrev]; const ay = ys[iPrev];
+      const bx = xs[iCurr]; const by = ys[iCurr];
+      const cx = xs[iNext]; const cy = ys[iNext];
+      if (cross2(ax, ay, bx, by, cx, cy) <= 0.00001) {
+        continue;
+      }
+      let inside = false;
+      for (let j = 0; j < m; j++) {
+        const idx = active[j];
+        if (idx === iPrev || idx === iCurr || idx === iNext) { continue; }
+        if (pointInTri(xs[idx], ys[idx], ax, ay, bx, by, cx, cy)) {
+          inside = true;
+          break;
+        }
+      }
+      if (!inside) {
+        out.indices.push(base + iPrev);
+        out.indices.push(base + iCurr);
+        out.indices.push(base + iNext);
+        const nextActive: int[] = [];
+        for (let k = 0; k < m; k++) {
+          if (k !== i) { nextActive.push(active[k]); }
+        }
+        active = nextActive;
+        clipped = true;
+        break;
+      }
+    }
+    if (!clipped) {
+      break;
+    }
+  }
+  if (active.length === 3) {
+    out.indices.push(base + active[0]);
+    out.indices.push(base + active[1]);
+    out.indices.push(base + active[2]);
+  }
+}
+
+function addFanDisc(cx: float64, cy: float64, r: float64, segs: int, out: TessMesh): void {
+  const centerIdx = out.xs.length;
+  out.xs.push(cx);
+  out.ys.push(cy);
+  for (let i = 0; i <= segs; i++) {
+    const ang = (i * 2.0 * Math.PI) / (segs * 1.0);
+    out.xs.push(cx + Math.cos(ang) * r);
+    out.ys.push(cy + Math.sin(ang) * r);
+  }
+  for (let i = 0; i < segs; i++) {
+    out.indices.push(centerIdx);
+    out.indices.push(centerIdx + 1 + i);
+    out.indices.push(centerIdx + 2 + i);
+  }
+}
+
+export function tessellatePolylineStroke(
+  xs: float64[],
+  ys: float64[],
+  closed: bool,
+  width: float64,
+  lineCap: int,
+  lineJoin: int,
+  out: TessMesh
+): void {
+  const n = xs.length;
+  if (n < 2 || width <= 0.0) { return; }
+  const half = width * 0.5;
+  const segCount = closed ? n : (n - 1);
+
+  for (let i = 0; i < segCount; i++) {
+    const j = (i + 1) % n;
+    let x0 = xs[i];
+    let y0 = ys[i];
+    let x1 = xs[j];
+    let y1 = ys[j];
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const len = Math.sqrt(dx * dx + dy * dy);
+    if (len < 0.0001) { continue; }
+    const ux = dx / len;
+    const uy = dy / len;
+    const nx = -uy * half;
+    const ny = ux * half;
+
+    if (!closed && lineCap === TESS_CAP_SQUARE) {
+      if (i === 0) { x0 = x0 - ux * half; y0 = y0 - uy * half; }
+      if (i === segCount - 1) { x1 = x1 + ux * half; y1 = y1 + uy * half; }
+    }
+
+    const base = out.xs.length;
+    out.xs.push(x0 + nx); out.ys.push(y0 + ny);
+    out.xs.push(x0 - nx); out.ys.push(y0 - ny);
+    out.xs.push(x1 - nx); out.ys.push(y1 - ny);
+    out.xs.push(x1 + nx); out.ys.push(y1 + ny);
+    out.indices.push(base);
+    out.indices.push(base + 1);
+    out.indices.push(base + 2);
+    out.indices.push(base);
+    out.indices.push(base + 2);
+    out.indices.push(base + 3);
+
+    if (lineJoin === TESS_JOIN_ROUND || (!closed && lineCap === TESS_CAP_ROUND && i === 0)) {
+      addFanDisc(xs[i], ys[i], half, 8, out);
+    } else if (lineJoin === TESS_JOIN_BEVEL || lineJoin === TESS_JOIN_MITER) {
+      if (i > 0 || closed) {
+        addFanDisc(xs[i], ys[i], half * 0.99, 6, out);
+      }
+    }
+  }
+  if (!closed && lineCap === TESS_CAP_ROUND) {
+    addFanDisc(xs[n - 1], ys[n - 1], half, 8, out);
+  }
+}

@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-24.04
+    env:
+      ERIS_VERSION: v1.3.1
+      WGPU_VERSION: v29.0.1.1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system packages (Vulkan software rasterizer + TrueType fonts + build tools)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libvulkan1 mesa-vulkan-drivers fonts-dejavu-core curl unzip ca-certificates
+
+      - name: Download ErisScript compiler package
+        run: |
+          mkdir -p "$RUNNER_TEMP/eris"
+          curl -fSL "https://github.com/ErisScript/erisscript/releases/download/${ERIS_VERSION}/erisscript-linux-x64.tar.gz" \
+            -o "$RUNNER_TEMP/eris.tar.gz"
+          tar -xzf "$RUNNER_TEMP/eris.tar.gz" -C "$RUNNER_TEMP/eris"
+          ERIS_BIN="$(find "$RUNNER_TEMP/eris" -type f -name eris | head -n 1)"
+          ERIS_PKG="$(dirname "$(dirname "$ERIS_BIN")")"
+          chmod +x "$ERIS_BIN"
+          echo "ERIS_BIN=$ERIS_BIN" >> "$GITHUB_ENV"
+          echo "ERIS_PKG=$ERIS_PKG" >> "$GITHUB_ENV"
+
+      - name: Sparse checkout ErisScript std and runtime sources (v1.3.1)
+        uses: actions/checkout@v4
+        with:
+          repository: ErisScript/erisscript
+          ref: v1.3.1
+          path: .eris-src
+          sparse-checkout: |
+            std
+            selfhost/runtime
+
+      - name: Download wgpu-native
+        run: |
+          mkdir -p "$RUNNER_TEMP/wgpu-native"
+          curl -fSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-x86_64-release.zip" \
+            -o "$RUNNER_TEMP/wgpu.zip"
+          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu-native"
+          echo "WGPU_NATIVE_DIR=$RUNNER_TEMP/wgpu-native" >> "$GITHUB_ENV"
+
+      - name: Install eris-wgpu from Eris Registry and build its native library
+        run: |
+          export ERIS_HOME="$RUNNER_TEMP/eris-home"
+          mkdir -p "$ERIS_HOME/store"
+          echo "ERIS_HOME=$ERIS_HOME" >> "$GITHUB_ENV"
+          "$ERIS_BIN" install
+          WGPU_PKG_DIR="$(find "$ERIS_HOME/store/registry" -maxdepth 1 -type d -name 'eris-wgpu-*' | head -n 1)"
+          test -d "$WGPU_PKG_DIR/native"
+          echo "WGPU_PKG_DIR=$WGPU_PKG_DIR" >> "$GITHUB_ENV"
+          chmod +x "$WGPU_PKG_DIR/native/build.sh"
+          bash "$WGPU_PKG_DIR/native/build.sh" "$RUNNER_TEMP/liberis_wgpu.a"
+
+      - name: Build and run tests/test_eriten.ers
+        working-directory: .eris-src
+        env:
+          ERIS_RUNTIME: ${{ env.ERIS_PKG }}/lib/liberis_rt_self.a
+          ERIS_C_INCLUDE: ${{ github.workspace }}/.eris-src/selfhost:/usr/include
+        run: |
+          "$ERIS_BIN" build "$GITHUB_WORKSPACE/tests/test_eriten.ers" --release \
+            -I "$WGPU_NATIVE_DIR/include" -I "$WGPU_PKG_DIR/native" \
+            -L "$WGPU_NATIVE_DIR/lib" -L "$RUNNER_TEMP" \
+            --link eris_wgpu --link wgpu_native \
+            -o "$RUNNER_TEMP/test_eriten"
+          LD_LIBRARY_PATH="$WGPU_NATIVE_DIR/lib" "$RUNNER_TEMP/test_eriten"
+
+      - name: Build and run examples/arcade_demo.ers
+        working-directory: .eris-src
+        env:
+          ERIS_RUNTIME: ${{ env.ERIS_PKG }}/lib/liberis_rt_self.a
+          ERIS_C_INCLUDE: ${{ github.workspace }}/.eris-src/selfhost:/usr/include
+        run: |
+          "$ERIS_BIN" build "$GITHUB_WORKSPACE/examples/arcade_demo.ers" --release \
+            -I "$WGPU_NATIVE_DIR/include" -I "$WGPU_PKG_DIR/native" \
+            -L "$WGPU_NATIVE_DIR/lib" -L "$RUNNER_TEMP" \
+            --link eris_wgpu --link wgpu_native \
+            -o "$RUNNER_TEMP/arcade_demo"
+          LD_LIBRARY_PATH="$WGPU_NATIVE_DIR/lib" "$RUNNER_TEMP/arcade_demo" "$RUNNER_TEMP/eriten_wgpu_demo.png"
+          test -s "$RUNNER_TEMP/eriten_wgpu_demo.png"

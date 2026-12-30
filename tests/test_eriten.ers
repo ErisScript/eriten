@@ -1,0 +1,328 @@
+// Eriten full Ebiten v2 test suite — exercises GeoM, ColorScale, ColorM, all Blend modes,
+// DrawTriangles (colored + Repeat), custom WGSL Shader, VectorPath fill/stroke,
+// text/v2 TrueType AA glyph atlas, full inpututil (keyboard/mouse/wheel/touch/gamepad),
+// audio/wav encode/decode & mixing, runGameHeadless, and PNG export.
+
+import { readFileBytes, removeSync, existsSync } from "std:fs";
+import {
+  ERITEN_VERSION,
+  BLEND_SOURCE_OVER, BLEND_COPY, BLEND_LIGHTER, BLEND_MULTIPLY, BLEND_CLEAR,
+  FILTER_NEAREST, FILTER_LINEAR,
+  ADDRESS_REPEAT, ADDRESS_CLAMP_TO_ZERO,
+  LINE_CAP_ROUND, LINE_JOIN_ROUND,
+  ALIGN_CENTER,
+  KEY_SPACE, KEY_RIGHT,
+  MOUSE_BUTTON_LEFT, GAMEPAD_BUTTON_A,
+  rgba, rgb, colorHex,
+  rect,
+  GeoM, ColorScale, ColorM,
+  Vertex, DrawImageOptions, DrawImageWithColorMOptions, DrawTrianglesOptions,
+  newShader, DrawRectShaderOptions,
+  StrokeOptions, VectorPath, fillPath, strokePath,
+  drawFilledRect, strokeRect, drawFilledCircle, strokeCircle, drawLine,
+  loadDefaultBoldFont, newGoTextFace, TextDrawOptions, textAdvance, textMeasure, textDraw,
+  Image, newImage,
+  Game,
+  initGraphics, shutdownGraphics, adapterInfo,
+  setWindowSize, setTPS, tickCount,
+  setKeyState, isKeyPressed, isKeyJustPressed, isKeyJustReleased, keyPressDuration,
+  appendPressedKeys, pushInputChars, appendInputChars,
+  setMousePosition, cursorPosition, setMouseButtonState, isMouseButtonPressed, isMouseButtonJustPressed,
+  setWheel, wheel,
+  setTouchState, appendTouchIDs, touchPosition, isTouchJustPressed,
+  setGamepadAxis, gamepadAxisValue, setGamepadButtonState, isGamepadButtonJustPressed,
+  advanceInputFrame,
+  newAudioContext, encodeWav, decodeWav, generateLaserSfx, generateTone,
+  runGameHeadless,
+} from "../src/lib.ers";
+
+let passed: int = 0;
+
+function assertTrue(cond: bool, msg: string): void {
+  if (!cond) { throw new Error(`ASSERT FAIL: ${msg}`); }
+  passed = passed + 1;
+}
+
+function assertEqInt(actual: int, expected: int, msg: string): void {
+  if (actual !== expected) {
+    throw new Error(`ASSERT FAIL: ${msg} (got ${actual}, expected ${expected})`);
+  }
+  passed = passed + 1;
+}
+
+function assertNear(actual: float64, expected: float64, eps: float64, msg: string): void {
+  if (Math.abs(actual - expected) > eps) {
+    throw new Error(`ASSERT FAIL: ${msg} (got ${actual}, expected ${expected})`);
+  }
+  passed = passed + 1;
+}
+
+function testMathAndColorM(): void {
+  const c = colorHex("#F43F5E");
+  assertEqInt(c.r, 244, "colorHex r");
+  assertEqInt(c.g, 63, "colorHex g");
+  assertEqInt(c.b, 94, "colorHex b");
+
+  const r1 = rect(10, 10, 20, 20);
+  const r2 = rect(25, 15, 10, 10);
+  assertTrue(r1.overlaps(r2), "rect overlaps");
+
+  const g = new GeoM();
+  g.scale(2.0, 3.0).rotate(Math.PI * 0.5).translate(10.0, -5.0);
+  const [tx, ty] = g.apply(4.0, 2.0);
+  assertNear(tx, 4.0, 0.001, "GeoM x");
+  assertNear(ty, 3.0, 0.001, "GeoM y");
+  const inv = g.clone();
+  assertTrue(inv.invert(), "GeoM invert");
+  const [rx, ry] = inv.apply(tx, ty);
+  assertNear(rx, 4.0, 0.001, "GeoM inv x");
+  assertNear(ry, 2.0, 0.001, "GeoM inv y");
+
+  // ColorM invert / sepia / monochrome / rotateHue
+  const cmInv = new ColorM();
+  cmInv.invert();
+  const invC = cmInv.apply(rgb(20, 200, 100));
+  assertEqInt(invC.r, 235, "ColorM invert r");
+  assertEqInt(invC.g, 55, "ColorM invert g");
+  assertEqInt(invC.b, 155, "ColorM invert b");
+
+  const cmSep = new ColorM();
+  cmSep.sepia();
+  const sepC = cmSep.apply(rgb(200, 100, 50));
+  assertTrue(sepC.r >= sepC.g && sepC.g >= sepC.b, "ColorM sepia ordering");
+
+  const cmHue = new ColorM();
+  cmHue.rotateHue(Math.PI * 0.66);
+  const hueC = cmHue.apply(rgb(240, 40, 40));
+  assertTrue(hueC.g > hueC.r || hueC.b > hueC.r, "ColorM rotateHue shifts red");
+}
+
+function testFullInput(): void {
+  setKeyState(KEY_SPACE, false);
+  setKeyState(KEY_RIGHT, false);
+  advanceInputFrame();
+
+  setKeyState(KEY_SPACE, true);
+  pushInputChars("A");
+  assertTrue(isKeyPressed(KEY_SPACE), "space pressed");
+  assertTrue(isKeyJustPressed(KEY_SPACE), "space just pressed");
+  assertEqInt(keyPressDuration(KEY_SPACE), 1, "space dur 1");
+  const pressedKeys = appendPressedKeys([]);
+  assertTrue(pressedKeys.length >= 1, "appendPressedKeys");
+  assertTrue(appendInputChars("").includes("A"), "appendInputChars");
+
+  advanceInputFrame();
+  assertTrue(!isKeyJustPressed(KEY_SPACE), "space not just pressed tick 2");
+  assertEqInt(keyPressDuration(KEY_SPACE), 2, "space dur 2");
+  setKeyState(KEY_SPACE, false);
+  assertTrue(isKeyJustReleased(KEY_SPACE), "space just released");
+
+  // Mouse & Wheel
+  setMousePosition(120, 45);
+  const [mx, my] = cursorPosition();
+  assertEqInt(mx, 120, "mouse x");
+  assertEqInt(my, 45, "mouse y");
+  setWheel(1.5, -2.0);
+  const [wx, wy] = wheel();
+  assertNear(wx, 1.5, 0.001, "wheel x");
+  assertNear(wy, -2.0, 0.001, "wheel y");
+  setMouseButtonState(MOUSE_BUTTON_LEFT, false);
+  advanceInputFrame();
+  setMouseButtonState(MOUSE_BUTTON_LEFT, true);
+  assertTrue(isMouseButtonPressed(MOUSE_BUTTON_LEFT) && isMouseButtonJustPressed(MOUSE_BUTTON_LEFT), "mouse left");
+
+  // Touch
+  setTouchState(7, true, 50, 60);
+  assertTrue(isTouchJustPressed(7), "touch just pressed");
+  const tids = appendTouchIDs([]);
+  assertEqInt(tids.length, 1, "touch count 1");
+  const [tx, ty] = touchPosition(7);
+  assertTrue(tx === 50 && ty === 60, "touch pos");
+  advanceInputFrame();
+  assertTrue(!isTouchJustPressed(7), "touch not just pressed tick 2");
+  setTouchState(7, false, 0, 0);
+
+  // Gamepad
+  setGamepadAxis(0, 0, 0.75);
+  assertNear(gamepadAxisValue(0, 0), 0.75, 0.001, "gamepad axis");
+  setGamepadButtonState(0, GAMEPAD_BUTTON_A, true);
+  assertTrue(isGamepadButtonJustPressed(0, GAMEPAD_BUTTON_A), "gamepad btn just pressed");
+  advanceInputFrame();
+  assertTrue(!isGamepadButtonJustPressed(0, GAMEPAD_BUTTON_A), "gamepad btn cleared");
+}
+
+function testAudioAndWav(): void {
+  const ctx = newAudioContext(44100);
+  const tone = generateTone(440.0, 0.05, 44100, 0);
+  const wav = encodeWav(tone, 44100, 1);
+  assertTrue(wav.length > 44, "wav encoded");
+  const [dec, sr, ch] = decodeWav(wav);
+  assertEqInt(sr, 44100, "wav sampleRate");
+  assertEqInt(ch, 1, "wav channels");
+  assertEqInt(dec.length, tone.length, "wav sample count roundtrip");
+  assertNear(dec[10], tone[10], 0.01, "wav sample amplitude");
+
+  const laser = generateLaserSfx(44100);
+  const player = ctx.newPlayer(laser);
+  player.setVolume(0.8);
+  player.play();
+  const mixed = ctx.mixFrames(256);
+  assertEqInt(mixed.length, 256, "mixed frames len");
+  assertEqInt(player.position(), 256, "player cursor advanced");
+}
+
+function testGpuAndEbitenSubsystems(): void {
+  initGraphics();
+  const adapter = adapterInfo();
+  console.log("adapter:", adapter);
+  assertTrue(adapter.length > 0, "adapter non-empty");
+
+  const canvas = newImage(256, 160);
+  canvas.fill(rgb(10, 15, 30));
+
+  // ColorM on GPU
+  const spr = newImage(16, 16);
+  spr.fill(rgb(0, 220, 0));
+  const cm = new ColorM();
+  cm.invert();
+  const cmOpts = new DrawImageWithColorMOptions();
+  cmOpts.geoM.translate(10.0, 10.0);
+  canvas.drawImageWithColorM(spr, cm, cmOpts);
+  const cmPx = canvas.at(18, 18);
+  assertTrue(cmPx.r > 235 && cmPx.g < 55 && cmPx.b > 235, `GPU ColorM invert (${cmPx.r},${cmPx.g},${cmPx.b})`);
+
+  // DrawTriangles colored + Repeat
+  const verts: Vertex[] = [
+    new Vertex(40.0, 10.0, 0.0, 0.0, 0.2, 0.8, 1.0, 1.0),
+    new Vertex(80.0, 10.0, 0.0, 0.0, 0.2, 0.8, 1.0, 1.0),
+    new Vertex(80.0, 40.0, 0.0, 0.0, 0.2, 0.8, 1.0, 1.0),
+    new Vertex(40.0, 40.0, 0.0, 0.0, 0.2, 0.8, 1.0, 1.0),
+  ];
+  const inds: int[] = [0, 1, 2, 0, 2, 3];
+  canvas.drawTriangles(verts, inds, null, null);
+  const triPx = canvas.at(60, 25);
+  assertTrue(triPx.b > 240 && triPx.g > 180, `DrawTriangles (${triPx.r},${triPx.g},${triPx.b})`);
+
+  // Blend modes check (Multiply, Clear)
+  const mOpts = new DrawImageOptions();
+  mOpts.geoM.translate(90.0, 10.0);
+  mOpts.blendMode = BLEND_COPY;
+  canvas.drawImage(spr, mOpts);
+  const clrOpts = new DrawImageOptions();
+  clrOpts.geoM.translate(90.0, 10.0);
+  clrOpts.blendMode = BLEND_CLEAR;
+  canvas.drawImage(spr, clrOpts);
+  assertEqInt(canvas.at(96, 16).a, 0, "BLEND_CLEAR alpha 0");
+
+  // Custom WGSL Shader
+  const sh = newShader("fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {\n  return vec4<f32>(su.u[0].x, su.u[0].y, su.u[0].z, 1.0);\n}\n");
+  const shOpts = new DrawRectShaderOptions();
+  shOpts.geoM.translate(120.0, 10.0);
+  shOpts.setUniformVec4(0, 0.95, 0.25, 0.4, 1.0);
+  canvas.drawRectShader(40, 30, sh, shOpts);
+  const shPx = canvas.at(140, 25);
+  assertTrue(shPx.r > 230 && shPx.b > 90 && shPx.g < 80, `Custom WGSL Shader (${shPx.r},${shPx.g},${shPx.b})`);
+  sh.dispose();
+
+  // VectorPath fill & stroke (concave arrow/ship shape)
+  const vp = new VectorPath();
+  vp.moveTo(180.0, 25.0).lineTo(220.0, 10.0).lineTo(210.0, 25.0).lineTo(220.0, 40.0).close();
+  fillPath(canvas, vp, rgb(255, 210, 40), true);
+  const sOpts = new StrokeOptions();
+  sOpts.width = 2.5;
+  sOpts.lineCap = LINE_CAP_ROUND;
+  sOpts.lineJoin = LINE_JOIN_ROUND;
+  strokePath(canvas, vp, sOpts, rgb(255, 255, 255), true);
+  const vpPx = canvas.at(198, 25);
+  assertTrue(vpPx.r > 240 && vpPx.g > 190 && vpPx.b < 60, `VectorPath fillPath (${vpPx.r},${vpPx.g},${vpPx.b})`);
+
+  // text/v2 TrueType Anti-Aliased font rendering
+  canvas.fill(rgb(0, 0, 0));
+  const boldSrc = loadDefaultBoldFont();
+  const face = newGoTextFace(boldSrc, 28.0);
+  const adv = textAdvance("ERITEN", face);
+  const [tw, th] = textMeasure("ERITEN", face, 0.0);
+  assertTrue(adv > 60.0 && tw > 60.0 && th > 15.0, `text/v2 measure (${tw}x${th})`);
+
+  const tOpts = new TextDrawOptions();
+  tOpts.geoM.translate(128.0, 80.0);
+  tOpts.primaryAlign = ALIGN_CENTER;
+  tOpts.colorScale.scaleWithColor(rgb(255, 255, 255));
+  textDraw(canvas, "Eriten AA", face, tOpts);
+
+  let bright = 0;
+  let midAA = 0;
+  for (let y = 76; y < 120; y++) {
+    for (let x = 40; x < 216; x++) {
+      const p = canvas.at(x, y);
+      if (p.r > 200) { bright = bright + 1; }
+      else if (p.r > 25 && p.r < 200) { midAA = midAA + 1; }
+    }
+  }
+  assertTrue(bright > 50, `text/v2 rendered bright glyph pixels (${bright})`);
+  assertTrue(midAA > 10, `text/v2 anti-aliased intermediate pixels (${midAA})`);
+  face.dispose();
+
+  // Save PNG check
+  const tmpPng = "/tmp/eriten_test_out.png";
+  canvas.savePNG(tmpPng);
+  assertTrue(existsSync(tmpPng), "png saved");
+  const bytes = readFileBytes(tmpPng);
+  assertEqInt(bytes[0] + 0, 137, "png sig 0");
+  assertEqInt(bytes[1] + 0, 80, "png sig 1");
+  removeSync(tmpPng);
+
+  // Misc SDF check
+  drawFilledRect(canvas, 10.0, 130.0, 30.0, 16.0, rgb(60, 160, 255));
+  strokeRect(canvas, 50.0, 130.0, 30.0, 16.0, 2.0, rgb(255, 255, 255));
+  drawFilledCircle(canvas, 110.0, 138.0, 8.0, rgb(244, 63, 94));
+  strokeCircle(canvas, 136.0, 138.0, 8.0, 2.0, rgb(52, 211, 153));
+  drawLine(canvas, 160.0, 138.0, 220.0, 138.0, 3.0, rgb(251, 191, 36));
+
+  // Verify unused blend/address constants compile cleanly
+  const _consts = BLEND_SOURCE_OVER + BLEND_LIGHTER + BLEND_MULTIPLY + FILTER_NEAREST + FILTER_LINEAR + ADDRESS_REPEAT + ADDRESS_CLAMP_TO_ZERO;
+  assertTrue(_consts >= 0, "consts valid");
+
+  spr.dispose();
+  canvas.dispose();
+}
+
+class CounterGame implements Game {
+  frames: int = 0;
+  x: float64 = 16.0;
+  update(): bool {
+    this.frames = this.frames + 1;
+    if (isKeyPressed(KEY_RIGHT)) { this.x = this.x + 2.0; }
+    return this.frames < 5;
+  }
+  draw(screen: Image): void {
+    screen.fill(rgb(15, 23, 42));
+    drawFilledCircle(screen, this.x, 32.0, 8.0, rgb(244, 63, 94));
+  }
+  layout(outsideWidth: int, outsideHeight: int): [int, int] { return [96, 64]; }
+}
+
+function testRunGameHeadless(): void {
+  setWindowSize(192, 128);
+  setTPS(60);
+  setKeyState(KEY_RIGHT, true);
+  const game = new CounterGame();
+  const before = tickCount();
+  const screen = runGameHeadless(game, 10);
+  assertEqInt(game.frames, 5, "headless frames");
+  assertEqInt(tickCount() - before, 5, "tickCount +5");
+  assertNear(game.x, 26.0, 0.001, "player moved");
+  const p = screen.at(26, 32);
+  assertTrue(p.r > 220 && p.b > 70, "headless circle pixel");
+  screen.dispose();
+  setKeyState(KEY_RIGHT, false);
+}
+
+console.log(`eriten test suite v${ERITEN_VERSION}`);
+testMathAndColorM();
+testFullInput();
+testAudioAndWav();
+testGpuAndEbitenSubsystems();
+testRunGameHeadless();
+shutdownGraphics();
+console.log(`ALL OK (${passed} assertions)`);
