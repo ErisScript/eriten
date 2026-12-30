@@ -25,39 +25,34 @@ Your Game (ErisScript)
 - **`audio` / `audio/wav`** — `AudioContext`, `AudioPlayer` mixing, RIFF/WAVE 16-bit PCM `encodeWav` / `decodeWav`, and procedural SFX (`generateTone`, `generateLaserSfx`, `generateExplosionSfx`).
 - **`ebitenutil`** — `debugPrint`, `debugPrintAt`, `debugPrintAtColor`, `saveImageAsPNG`, `newImageFromPNG`, and `newImageFromFile` (pure ErisScript PNG encode + RFC 1950/1951 inflate decode).
 
-## Install / インストール
+## Install (Zero C Compiler Required / C コンパイル不要)
 
 ```bash
 eris search eriten
 eris install eriten
-```
 
-Build the native bridge from the installed [`eris-wgpu`](https://github.com/ErisScript/eris-wgpu) package and [`wgpu-native`](https://github.com/gfx-rs/wgpu-native/releases) (`v29.0.1.1`):
-
-```bash
-export WGPU_NATIVE_DIR=/path/to/wgpu-native
-export WGPU_PKG_DIR="${ERIS_HOME:-$HOME/.eris}/store/registry/eris-wgpu-0.2.0"
-bash "$WGPU_PKG_DIR/native/build.sh" /tmp/liberis_wgpu.a
+WGPU_PKG_DIR="${ERIS_HOME:-$HOME/.eris}/store/registry/eris-wgpu-0.3.0"
+bash "$WGPU_PKG_DIR/scripts/fetch-prebuilt.sh"
 ```
 
 ## Build & Run / ビルドと実行
 
 ```bash
-# Run full unit & GPU integration tests
+# Run full unit & GPU integration tests (no C compilation required)
 eris build tests/test_eriten.ers --release \
-  -I "$WGPU_NATIVE_DIR/include" -I "$WGPU_PKG_DIR/native" \
-  -L "$WGPU_NATIVE_DIR/lib" -L /tmp \
+  -I "$WGPU_PKG_DIR/native" -I "$WGPU_PKG_DIR/native/vendor" \
+  -L "$WGPU_PKG_DIR/prebuilt/linux-x86_64" \
   --link eris_wgpu --link wgpu_native \
   -o /tmp/test_eriten
-LD_LIBRARY_PATH="$WGPU_NATIVE_DIR/lib" /tmp/test_eriten
+LD_LIBRARY_PATH="$WGPU_PKG_DIR/prebuilt/linux-x86_64" /tmp/test_eriten
 
 # Run the arcade demo (writes docs/images/eriten_wgpu_demo.png)
 eris build examples/arcade_demo.ers --release \
-  -I "$WGPU_NATIVE_DIR/include" -I "$WGPU_PKG_DIR/native" \
-  -L "$WGPU_NATIVE_DIR/lib" -L /tmp \
+  -I "$WGPU_PKG_DIR/native" -I "$WGPU_PKG_DIR/native/vendor" \
+  -L "$WGPU_PKG_DIR/prebuilt/linux-x86_64" \
   --link eris_wgpu --link wgpu_native \
   -o /tmp/arcade_demo
-LD_LIBRARY_PATH="$WGPU_NATIVE_DIR/lib" /tmp/arcade_demo docs/images/eriten_wgpu_demo.png
+LD_LIBRARY_PATH="$WGPU_PKG_DIR/prebuilt/linux-x86_64" /tmp/arcade_demo docs/images/eriten_wgpu_demo.png
 ```
 
 ## Quick Start / クイックスタート

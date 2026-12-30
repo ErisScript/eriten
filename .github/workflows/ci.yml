@@ -16,10 +16,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install system packages (Vulkan software rasterizer + TrueType/Japanese fonts + build tools)
+      - name: Install system packages (Vulkan software rasterizer + TrueType/Japanese fonts)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-ipafont-gothic curl unzip ca-certificates
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-ipafont-gothic curl ca-certificates
 
       - name: Download ErisScript v1.3.2 All-in-One compiler package
         run: |
@@ -31,40 +31,31 @@ jobs:
           chmod +x "$ERIS_BIN"
           echo "ERIS_BIN=$ERIS_BIN" >> "$GITHUB_ENV"
 
-      - name: Download wgpu-native
-        run: |
-          mkdir -p "$RUNNER_TEMP/wgpu-native"
-          curl -fSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-x86_64-release.zip" \
-            -o "$RUNNER_TEMP/wgpu.zip"
-          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu-native"
-          echo "WGPU_NATIVE_DIR=$RUNNER_TEMP/wgpu-native" >> "$GITHUB_ENV"
-
-      - name: Install eris-wgpu from Eris Registry and build its native library
+      - name: Install eris-wgpu from Eris Registry and fetch prebuilt runtime (zero C compile)
         run: |
           export ERIS_HOME="$RUNNER_TEMP/eris-home"
           echo "ERIS_HOME=$ERIS_HOME" >> "$GITHUB_ENV"
           "$ERIS_BIN" install
           WGPU_PKG_DIR="$(find "$ERIS_HOME/store/registry" -maxdepth 1 -type d -name 'eris-wgpu-*' | head -n 1)"
-          test -d "$WGPU_PKG_DIR/native"
+          test -f "$WGPU_PKG_DIR/prebuilt/linux-x86_64/liberis_wgpu.a"
           echo "WGPU_PKG_DIR=$WGPU_PKG_DIR" >> "$GITHUB_ENV"
-          chmod +x "$WGPU_PKG_DIR/native/build.sh"
-          bash "$WGPU_PKG_DIR/native/build.sh" "$RUNNER_TEMP/liberis_wgpu.a"
+          bash "$WGPU_PKG_DIR/scripts/fetch-prebuilt.sh"
 
       - name: Build and run tests/test_eriten.ers
         run: |
           "$ERIS_BIN" build "$GITHUB_WORKSPACE/tests/test_eriten.ers" --release \
-            -I "$WGPU_NATIVE_DIR/include" -I "$WGPU_PKG_DIR/native" \
-            -L "$WGPU_NATIVE_DIR/lib" -L "$RUNNER_TEMP" \
+            -I "$WGPU_PKG_DIR/native" -I "$WGPU_PKG_DIR/native/vendor" \
+            -L "$WGPU_PKG_DIR/prebuilt/linux-x86_64" \
             --link eris_wgpu --link wgpu_native \
             -o "$RUNNER_TEMP/test_eriten"
-          LD_LIBRARY_PATH="$WGPU_NATIVE_DIR/lib" "$RUNNER_TEMP/test_eriten"
+          LD_LIBRARY_PATH="$WGPU_PKG_DIR/prebuilt/linux-x86_64" "$RUNNER_TEMP/test_eriten"
 
       - name: Build and run examples/arcade_demo.ers
         run: |
           "$ERIS_BIN" build "$GITHUB_WORKSPACE/examples/arcade_demo.ers" --release \
-            -I "$WGPU_NATIVE_DIR/include" -I "$WGPU_PKG_DIR/native" \
-            -L "$WGPU_NATIVE_DIR/lib" -L "$RUNNER_TEMP" \
+            -I "$WGPU_PKG_DIR/native" -I "$WGPU_PKG_DIR/native/vendor" \
+            -L "$WGPU_PKG_DIR/prebuilt/linux-x86_64" \
             --link eris_wgpu --link wgpu_native \
             -o "$RUNNER_TEMP/arcade_demo"
-          LD_LIBRARY_PATH="$WGPU_NATIVE_DIR/lib" "$RUNNER_TEMP/arcade_demo" "$RUNNER_TEMP/eriten_wgpu_demo.png"
+          LD_LIBRARY_PATH="$WGPU_PKG_DIR/prebuilt/linux-x86_64" "$RUNNER_TEMP/arcade_demo" "$RUNNER_TEMP/eriten_wgpu_demo.png"
           test -s "$RUNNER_TEMP/eriten_wgpu_demo.png"

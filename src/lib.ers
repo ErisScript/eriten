@@ -75,7 +75,7 @@ import {
   wgpuWindowPresent,
 } from "eris-wgpu";
 
-export const ERITEN_VERSION: string = "0.2.0";
+export const ERITEN_VERSION: string = "0.2.1";
 
 // --- All 13 Ebiten Blend modes ---
 export const BLEND_SOURCE_OVER: int = 0;
