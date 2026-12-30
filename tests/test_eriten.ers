@@ -20,8 +20,9 @@ import {
   newShader, DrawRectShaderOptions,
   StrokeOptions, VectorPath, fillPath, strokePath,
   drawFilledRect, strokeRect, drawFilledCircle, strokeCircle, drawLine,
-  loadDefaultBoldFont, newGoTextFace, TextDrawOptions, textAdvance, textMeasure, textDraw,
-  Image, newImage,
+  loadDefaultBoldFont, loadDefaultJapaneseFont, newGoTextFace, TextDrawOptions, textAdvance, textMeasure, textDraw,
+  Image, newImage, newImageFromFile, saveImageAsPNG, flush,
+  drawCallCount, resetDrawCallCount,
   Game,
   initGraphics, shutdownGraphics, adapterInfo,
   setWindowSize, setTPS, tickCount,
@@ -318,11 +319,116 @@ function testRunGameHeadless(): void {
   setKeyState(KEY_RIGHT, false);
 }
 
+function testV02Features(): void {
+  // 1. Batched text/v2 textDraw: multi-line string renders in 1 GPU draw call
+  const boldSrc = loadDefaultBoldFont();
+  const boldFace = newGoTextFace(boldSrc, 20.0);
+  // Warm up atlas first so initial atlas clear/upload is excluded from draw count
+  const warm = newImage(64, 32);
+  textDraw(warm, "ERITEN BATCHED TEXT\nSECOND LINE", boldFace, null);
+  flush();
+  warm.dispose();
+
+  const canvas = newImage(320, 96);
+  canvas.fill(rgb(0, 0, 0));
+  flush();
+  resetDrawCallCount();
+  const to = new TextDrawOptions();
+  to.geoM.translate(12.0, 12.0);
+  to.colorScale.scaleWithColor(rgb(255, 255, 255));
+  textDraw(canvas, "ERITEN BATCHED TEXT\nSECOND LINE", boldFace, to);
+  flush();
+  assertEqInt(drawCallCount(), 1, "batched multi-line textDraw emits 1 draw call");
+  let litText = 0;
+  for (let y = 0; y < 96; y++) {
+    for (let x = 0; x < 320; x++) {
+      if (canvas.at(x, y).r > 120) { litText = litText + 1; }
+    }
+  }
+  assertTrue(litText > 100, `batched textDraw produced lit pixels (got ${litText})`);
+  canvas.dispose();
+
+  // 2. Japanese TTF anti-aliased rendering (ipagp.ttf / system JP font)
+  const jpSrc = loadDefaultJapaneseFont();
+  const jpFace = newGoTextFace(jpSrc, 28.0);
+  const jpImg = newImage(320, 64);
+  jpImg.fill(rgb(0, 0, 0));
+  const jOpts = new TextDrawOptions();
+  jOpts.geoM.translate(8.0, 12.0);
+  jOpts.colorScale.scaleWithColor(rgb(255, 255, 255));
+  textDraw(jpImg, "こんにちは世界 2026", jpFace, jOpts);
+  flush();
+  let jpBright = 0;
+  let jpAA = 0;
+  for (let y = 0; y < 64; y++) {
+    for (let x = 0; x < 320; x++) {
+      const v = jpImg.at(x, y).r;
+      if (v > 200) { jpBright = jpBright + 1; }
+      else if (v > 10 && v <= 200) { jpAA = jpAA + 1; }
+    }
+  }
+  assertTrue(jpBright > 100 && jpAA > 50, `Japanese TTF AA rendered (bright=${jpBright}, aa=${jpAA})`);
+  jpImg.dispose();
+
+  // 3. Pure ErisScript PNG encode + decode round-trip
+  const srcImg = newImage(32, 24);
+  srcImg.set(0, 0, rgba(255, 0, 0, 255));
+  srcImg.set(31, 0, rgba(0, 255, 0, 255));
+  srcImg.set(0, 23, rgba(0, 0, 255, 255));
+  srcImg.set(31, 23, rgba(255, 255, 0, 255));
+  srcImg.set(16, 12, rgba(12, 134, 245, 200));
+  const rtPath = "/tmp/eriten_png_roundtrip_test.png";
+  saveImageAsPNG(srcImg, rtPath);
+  const loaded = newImageFromFile(rtPath);
+  const lw = loaded.width();
+  const lh = loaded.height();
+  assertEqInt(lw, 32, "PNG decode width");
+  assertEqInt(lh, 24, "PNG decode height");
+  const c00 = loaded.at(0, 0);
+  const c10 = loaded.at(31, 0);
+  const c01 = loaded.at(0, 23);
+  const c11 = loaded.at(31, 23);
+  const cmid = loaded.at(16, 12);
+  assertTrue(c00.r === 255 && c00.g === 0 && c00.b === 0 && c00.a === 255, "PNG roundtrip TL");
+  assertTrue(c10.r === 0 && c10.g === 255 && c10.b === 0 && c10.a === 255, "PNG roundtrip TR");
+  assertTrue(c01.r === 0 && c01.g === 0 && c01.b === 255 && c01.a === 255, "PNG roundtrip BL");
+  assertTrue(c11.r === 255 && c11.g === 255 && c11.b === 0 && c11.a === 255, "PNG roundtrip BR");
+  assertTrue(cmid.r === 12 && cmid.g === 134 && cmid.b === 245 && cmid.a === 200, "PNG roundtrip center");
+  loaded.dispose();
+  srcImg.dispose();
+  if (existsSync(rtPath)) { removeSync(rtPath); }
+
+  // 4. 4-texture custom WGSL shader via DrawRectShaderOptions
+  const t0 = newImage(4, 4); t0.fill(rgba(255, 0, 0, 255));
+  const t1 = newImage(4, 4); t1.fill(rgba(0, 255, 0, 255));
+  const t2 = newImage(4, 4); t2.fill(rgba(0, 0, 255, 255));
+  const t3 = newImage(4, 4); t3.fill(rgba(0, 0, 0, 255));
+  const sh4 = newShader(
+    "fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {\n" +
+    "  return vec4<f32>(textureSample(tex0, samp, uv).r * 0.5, textureSample(tex1, samp, uv).g * 0.5, textureSample(tex2, samp, uv).b * 0.5, textureSample(tex3, samp, uv).a);\n" +
+    "}\n"
+  );
+  const dst4 = newImage(32, 32);
+  dst4.fill(rgba(0, 0, 0, 255));
+  const so = new DrawRectShaderOptions();
+  so.images.push(t0);
+  so.images.push(t1);
+  so.images.push(t2);
+  so.images.push(t3);
+  so.blendMode = BLEND_COPY;
+  dst4.drawRectShader(32, 32, sh4, so);
+  const p4 = dst4.at(16, 16);
+  assertTrue(Math.abs(p4.r - 128) <= 4 && Math.abs(p4.g - 128) <= 4 && Math.abs(p4.b - 128) <= 4 && p4.a === 255, "eriten 4-texture shader");
+  sh4.dispose();
+  t0.dispose(); t1.dispose(); t2.dispose(); t3.dispose(); dst4.dispose();
+}
+
 console.log(`eriten test suite v${ERITEN_VERSION}`);
 testMathAndColorM();
 testFullInput();
 testAudioAndWav();
 testGpuAndEbitenSubsystems();
 testRunGameHeadless();
+testV02Features();
 shutdownGraphics();
 console.log(`ALL OK (${passed} assertions)`);

@@ -17,13 +17,13 @@ Your Game (ErisScript)
 
 ## Features / 移植済み機能
 
-- **`ebiten` Core** — `Game` interface (`update`, `draw`, `layout`), `RunGameOptions`, `Image` / `subImage` / `writePixels` / `readPixels`, `GeoM`, `ColorScale`, `Color` / `colorHex`, `Rect`, **all 13 `Blend` modes**, `FILTER_NEAREST` / `FILTER_LINEAR`, `ADDRESS_CLAMP_TO_ZERO` / `REPEAT` / `CLAMP_TO_EDGE`, `drawTriangles`, custom WGSL `Shader` (`newShader`, `drawRectShader`, `drawTrianglesShader`), window/cursor/TPS controls.
+- **`ebiten` Core** — `Game` & `GameWithLayoutF` interfaces, `RunGameOptions` (`headless`), `Image` / `subImage` / `writePixels` / `readPixels`, `GeoM`, `ColorScale`, `Color` / `colorHex`, `Rect`, **all 13 `Blend` modes**, `FILTER_NEAREST` / `FILTER_LINEAR`, `ADDRESS_CLAMP_TO_ZERO` / `REPEAT` / `CLAMP_TO_EDGE`, `drawTriangles`, custom WGSL `Shader` (`newShader`, `drawRectShader`, `drawTrianglesShader`, up to **4 texture slots** `tex0..tex3`), live OS window + swapchain (`eris-wgpu` v0.2.0), cursor/TPS controls, and `drawCallCount` profiling.
 - **`colorm`** — 5×4 `ColorM` affine color matrix (`concat`, `scale`, `translate`, `rotateHue`, `changeHSV`, `invert`, `monochrome`, `sepia`, `apply`, GPU `drawImageWithColorM` & `drawTrianglesWithColorM`).
-- **`text/v2`** — Pure ErisScript TrueType (`.ttf`) SFNT parser + 8× vertical × analytic horizontal **anti-aliased** scanline rasterizer with GPU glyph atlas (`GoTextFaceSource`, `GoTextFace`, `loadDefaultBoldFont`, `loadDefaultSansFont`, `loadDefaultMonoFont`, `textAdvance`, `textMeasure`, `textDraw`, `ALIGN_START` / `ALIGN_CENTER` / `ALIGN_END`, kerning, `cmap` Format 4 & 12, composite glyphs).
+- **`text/v2`** — Pure ErisScript TrueType (`.ttf`) SFNT parser + 8× vertical × analytic horizontal **anti-aliased** scanline rasterizer with **batched GPU glyph atlas** (`textDraw` renders multi-line text in **1 GPU draw call**!), `GoTextFaceSource`, `GoTextFace`, `loadDefaultBoldFont`, `loadDefaultSansFont`, `loadDefaultMonoFont`, `loadDefaultJapaneseFont`, `textAdvance`, `textMeasure`, `textDraw`, `ALIGN_START` / `ALIGN_CENTER` / `ALIGN_END`, kerning, `cmap` Format 4 & 12, composite glyphs.
 - **`vector`** — `VectorPath` (`moveTo`, `lineTo`, `quadTo`, `cubicTo`, `arc`, `close`), ear-clipping concave/convex `fillPath`, `strokePath` (Butt/Round/Square caps, Miter/Bevel/Round joins), plus SDF rounded rects, circles, and capsule lines.
-- **`input` / `inpututil`** — Keyboard (`appendPressedKeys`, `appendJustPressedKeys`, `appendJustReleasedKeys`, `appendInputChars`, `keyPressDuration`), Mouse & Wheel, Touch (`appendTouchIDs`, `touchPosition`, `touchDuration`), and Gamepad (`appendGamepadIDs`, axes, buttons).
+- **`input` / `inpututil`** — Keyboard (`appendPressedKeys`, `appendJustPressedKeys`, `appendJustReleasedKeys`, `appendInputChars`, `keyPressDuration`), Mouse & Wheel, Touch (`appendTouchIDs`, `touchPosition`, `touchDuration`), and Gamepad (`appendGamepadIDs`, axes, buttons) — wired to live OS window events when running windowed.
 - **`audio` / `audio/wav`** — `AudioContext`, `AudioPlayer` mixing, RIFF/WAVE 16-bit PCM `encodeWav` / `decodeWav`, and procedural SFX (`generateTone`, `generateLaserSfx`, `generateExplosionSfx`).
-- **`ebitenutil`** — `debugPrint`, `debugPrintAt`, `debugPrintAtColor`, `saveImageAsPNG` (pure ErisScript CRC32 + Adler32 + zlib PNG writer).
+- **`ebitenutil`** — `debugPrint`, `debugPrintAt`, `debugPrintAtColor`, `saveImageAsPNG`, `newImageFromPNG`, and `newImageFromFile` (pure ErisScript PNG encode + RFC 1950/1951 inflate decode).
 
 ## Install / インストール
 
@@ -36,7 +36,7 @@ Build the native bridge from the installed [`eris-wgpu`](https://github.com/Eris
 
 ```bash
 export WGPU_NATIVE_DIR=/path/to/wgpu-native
-export WGPU_PKG_DIR="${ERIS_HOME:-$HOME/.eris}/store/registry/eris-wgpu-0.1.0"
+export WGPU_PKG_DIR="${ERIS_HOME:-$HOME/.eris}/store/registry/eris-wgpu-0.2.0"
 bash "$WGPU_PKG_DIR/native/build.sh" /tmp/liberis_wgpu.a
 ```
 
@@ -65,12 +65,12 @@ LD_LIBRARY_PATH="$WGPU_NATIVE_DIR/lib" /tmp/arcade_demo docs/images/eriten_wgpu_
 ```ts
 import {
   Game, Image, rgb, VectorPath, fillPath,
-  loadDefaultBoldFont, newGoTextFace, TextDrawOptions, textDraw, ALIGN_CENTER,
+  loadDefaultBoldFont, GoTextFace, newGoTextFace, TextDrawOptions, textDraw, ALIGN_CENTER,
   runGameHeadless, shutdownGraphics,
 } from "eriten";
 
 class MyGame implements Game {
-  face = newGoTextFace(loadDefaultBoldFont(), 24.0);
+  face: GoTextFace = newGoTextFace(loadDefaultBoldFont(), 24.0);
   frame: int = 0;
 
   update(): bool {

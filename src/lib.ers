@@ -14,7 +14,7 @@
 import { existsSync, readFileBytes } from "std:fs";
 import { toU8 } from "std:bytes";
 import { now, sleep } from "std:time";
-import { writePngRgba } from "./png.ers";
+import { writePngRgba, decodePngRgba } from "./png.ers";
 import { TtfFont, RasterGlyph, floorInt, ceilInt } from "./ttf.ers";
 import {
   TessMesh, TESS_CAP_BUTT, TESS_CAP_ROUND, TESS_CAP_SQUARE,
@@ -25,11 +25,16 @@ import {
   encodeWav16, decodeWav16, synthTone, synthLaser, synthExplosion,
 } from "./audio_wav.ers";
 import {
+  WGPU_EVENT_KEY_DOWN, WGPU_EVENT_KEY_UP, WGPU_EVENT_MOUSE_MOVE,
+  WGPU_EVENT_MOUSE_DOWN, WGPU_EVENT_MOUSE_UP, WGPU_EVENT_WHEEL,
+  WGPU_EVENT_RESIZE, WGPU_EVENT_CHAR,
   wgpuInit,
   wgpuShutdown,
   wgpuPrintAdapter,
   wgpuAdapterInfo,
   wgpuFlush,
+  wgpuDrawCallCount,
+  wgpuResetDrawCallCount,
   wgpuColorMReset,
   wgpuColorMSetRow,
   wgpuTextureCreate,
@@ -49,15 +54,28 @@ import {
   wgpuShaderCreate,
   wgpuShaderDestroy,
   wgpuShaderSetVec4,
-  wgpuDrawRectShader,
-  wgpuDrawTrianglesShader,
+  wgpuDrawRectShader4,
+  wgpuDrawTrianglesShader4,
   wgpuDrawRect,
   wgpuDrawCircle,
   wgpuDrawLine,
   wgpuDrawText,
+  wgpuWindowOpen,
+  wgpuWindowClose,
+  wgpuWindowIsOpen,
+  wgpuWindowSetTitle,
+  wgpuWindowSetSize,
+  wgpuWindowWidth,
+  wgpuWindowHeight,
+  wgpuWindowPoll,
+  wgpuWindowEventCount,
+  wgpuWindowEventType,
+  wgpuWindowEventA,
+  wgpuWindowEventB,
+  wgpuWindowPresent,
 } from "eris-wgpu";
 
-export const ERITEN_VERSION: string = "0.1.0";
+export const ERITEN_VERSION: string = "0.2.0";
 
 // --- All 13 Ebiten Blend modes ---
 export const BLEND_SOURCE_OVER: int = 0;
@@ -775,6 +793,7 @@ export class RunGameOptions {
   singleThread: bool = false;
   initUnfocused: bool = false;
   fpsMode: int = 0;
+  headless: bool = false;
 }
 
 // --- Engine lifecycle & window controls ---
@@ -795,13 +814,29 @@ export function adapterInfo(): string {
   return wgpuAdapterInfo();
 }
 
+export function drawCallCount(): int {
+  return wgpuDrawCallCount();
+}
+
+export function resetDrawCallCount(): void {
+  wgpuResetDrawCallCount();
+}
+
 export function setWindowSize(w: int, h: int): void {
   if (w > 0) { gWindowW = w; }
   if (h > 0) { gWindowH = h; }
+  if (wgpuWindowIsOpen()) {
+    wgpuWindowSetSize(gWindowW, gWindowH);
+  }
 }
 
 export function windowSize(): [int, int] { return [gWindowW, gWindowH]; }
-export function setWindowTitle(title: string): void { gWindowTitle = title; }
+export function setWindowTitle(title: string): void {
+  gWindowTitle = title;
+  if (wgpuWindowIsOpen()) {
+    wgpuWindowSetTitle(title);
+  }
+}
 export function windowTitle(): string { return gWindowTitle; }
 export function setWindowResizable(v: bool): void { gWindowResizable = v; }
 export function isWindowResizable(): bool { return gWindowResizable; }
@@ -1097,6 +1132,8 @@ export class Image {
     const filter = opts !== null ? opts.filter : FILTER_LINEAR;
     let s0Id = 0;
     let s1Id = 0;
+    let s2Id = 0;
+    let s3Id = 0;
     if (opts !== null) {
       if (opts.images.length > 0) {
         const s0 = opts.images[0].rootImage();
@@ -1106,6 +1143,14 @@ export class Image {
         const s1 = opts.images[1].rootImage();
         if (!s1.disposed && s1.id > 0) { s1.syncUpload(); s1Id = s1.id; }
       }
+      if (opts.images.length > 2) {
+        const s2 = opts.images[2].rootImage();
+        if (!s2.disposed && s2.id > 0) { s2.syncUpload(); s2Id = s2.id; }
+      }
+      if (opts.images.length > 3) {
+        const s3 = opts.images[3].rootImage();
+        if (!s3.disposed && s3.id > 0) { s3.syncUpload(); s3Id = s3.id; }
+      }
       for (let slot = 0; slot < 8; slot++) {
         const b = slot * 4;
         if (b + 3 < opts.uniforms.length) {
@@ -1113,10 +1158,10 @@ export class Image {
         }
       }
     }
-    wgpuDrawRectShader(
+    wgpuDrawRectShader4(
       dstRoot.id, shader.id,
       width * 1.0, height * 1.0,
-      s0Id, s1Id,
+      s0Id, s1Id, s2Id, s3Id,
       g.m00, g.m01, g.m02 + this.srcX * 1.0,
       g.m10, g.m11, g.m12 + this.srcY * 1.0,
       blend, filter
@@ -1133,6 +1178,8 @@ export class Image {
     const filter = opts !== null ? opts.filter : FILTER_LINEAR;
     let s0Id = 0;
     let s1Id = 0;
+    let s2Id = 0;
+    let s3Id = 0;
     if (opts !== null) {
       if (opts.images.length > 0) {
         const s0 = opts.images[0].rootImage();
@@ -1141,6 +1188,14 @@ export class Image {
       if (opts.images.length > 1) {
         const s1 = opts.images[1].rootImage();
         if (!s1.disposed && s1.id > 0) { s1.syncUpload(); s1Id = s1.id; }
+      }
+      if (opts.images.length > 2) {
+        const s2 = opts.images[2].rootImage();
+        if (!s2.disposed && s2.id > 0) { s2.syncUpload(); s2Id = s2.id; }
+      }
+      if (opts.images.length > 3) {
+        const s3 = opts.images[3].rootImage();
+        if (!s3.disposed && s3.id > 0) { s3.syncUpload(); s3Id = s3.id; }
       }
       for (let slot = 0; slot < 8; slot++) {
         const b = slot * 4;
@@ -1161,7 +1216,7 @@ export class Image {
     for (let i = 0; i < indices.length; i++) {
       wgpuTriIndex(indices[i]);
     }
-    wgpuDrawTrianglesShader(dstRoot.id, shader.id, s0Id, s1Id, blend, filter);
+    wgpuDrawTrianglesShader4(dstRoot.id, shader.id, s0Id, s1Id, s2Id, s3Id, blend, filter);
     dstRoot.markGpuDirty();
   }
 
@@ -1514,6 +1569,17 @@ export function loadDefaultMonoFont(): GoTextFaceSource {
   ]);
 }
 
+export function loadDefaultJapaneseFont(): GoTextFaceSource {
+  return tryLoadFirstFont([
+    "/usr/share/fonts/opentype/ipafont-gothic/ipagp.ttf",
+    "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
+    "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+    "/usr/share/fonts/truetype/takao-gothic/TakaoPGothic.ttf",
+    "C:/Windows/Fonts/msgothic.ttc",
+    "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+  ]);
+}
+
 export class GoTextFace {
   source: GoTextFaceSource;
   size: float64 = 16.0;
@@ -1671,6 +1737,13 @@ export function textDraw(dst: Image, str: string, face: GoTextFace, opts: TextDr
     baseY = m.hAscent - totalH;
   }
 
+  const verts: Vertex[] = [];
+  const indices: int[] = [];
+  const cr = o.colorScale.r;
+  const cg = o.colorScale.g;
+  const cb = o.colorScale.b;
+  const ca = o.colorScale.a;
+
   for (let li = 0; li < lines.length; li++) {
     const line = lines[li];
     const lineW = textAdvance(line, face);
@@ -1687,17 +1760,41 @@ export function textDraw(dst: Image, str: string, face: GoTextFace, opts: TextDr
         penX = penX + face.source.ttf.kerningFont(prevGid, g.gid) * sc;
       }
       if (g.aw > 0 && g.ah > 0) {
-        const sub = atlas.subImage(new Rect(g.ax, g.ay, g.aw, g.ah));
-        const dOpts = new DrawImageOptions();
-        dOpts.geoM.translate(penX + g.bearingX, baselineY - g.bearingY).concat(o.geoM);
-        dOpts.colorScale = o.colorScale.clone();
-        dOpts.blendMode = o.blendMode;
-        dOpts.filter = o.filter;
-        dst.drawImage(sub, dOpts);
+        const x0 = penX + g.bearingX;
+        const y0 = baselineY - g.bearingY;
+        const x1 = x0 + g.aw * 1.0;
+        const y1 = y0 + g.ah * 1.0;
+        const [d0x, d0y] = o.geoM.apply(x0, y0);
+        const [d1x, d1y] = o.geoM.apply(x1, y0);
+        const [d2x, d2y] = o.geoM.apply(x1, y1);
+        const [d3x, d3y] = o.geoM.apply(x0, y1);
+        const u0 = g.ax * 1.0;
+        const v0 = g.ay * 1.0;
+        const u1 = (g.ax + g.aw) * 1.0;
+        const v1 = (g.ay + g.ah) * 1.0;
+        const base = verts.length;
+        verts.push(new Vertex(d0x, d0y, u0, v0, cr, cg, cb, ca));
+        verts.push(new Vertex(d1x, d1y, u1, v0, cr, cg, cb, ca));
+        verts.push(new Vertex(d2x, d2y, u1, v1, cr, cg, cb, ca));
+        verts.push(new Vertex(d3x, d3y, u0, v1, cr, cg, cb, ca));
+        indices.push(base);
+        indices.push(base + 1);
+        indices.push(base + 2);
+        indices.push(base);
+        indices.push(base + 2);
+        indices.push(base + 3);
       }
       penX = penX + g.advance;
       prevGid = g.gid;
     }
+  }
+
+  if (verts.length > 0) {
+    const triOpts = new DrawTrianglesOptions();
+    triOpts.blendMode = o.blendMode;
+    triOpts.filter = o.filter;
+    triOpts.address = ADDRESS_CLAMP_TO_EDGE;
+    dst.drawTriangles(verts, indices, atlas, triOpts);
   }
 }
 
@@ -1720,6 +1817,18 @@ export function debugPrintAtColor(dst: Image, text: string, x: float64, y: float
 
 export function saveImageAsPNG(img: Image, path: string): void {
   img.savePNG(path);
+}
+
+export function newImageFromPNG(bytes: uint8[]): Image {
+  const [w, h, rgba] = decodePngRgba(bytes);
+  return newImageFromRGBA(w, h, rgba);
+}
+
+export function newImageFromFile(path: string): Image {
+  if (!existsSync(path)) {
+    throw new Error(`newImageFromFile: file not found: ${path}`);
+  }
+  return newImageFromPNG(readFileBytes(path));
 }
 
 // --- Input & inpututil ---
@@ -2060,6 +2169,39 @@ export interface Game {
   layout(outsideWidth: int, outsideHeight: int): [int, int];
 }
 
+export interface GameWithLayoutF {
+  update(): bool;
+  draw(screen: Image): void;
+  layoutF(outsideWidth: float64, outsideHeight: float64): [float64, float64];
+}
+
+function drainWindowEvents(): void {
+  const n = wgpuWindowEventCount();
+  for (let i = 0; i < n; i++) {
+    const et = wgpuWindowEventType(i);
+    const a = wgpuWindowEventA(i);
+    const b = wgpuWindowEventB(i);
+    if (et === WGPU_EVENT_KEY_DOWN) {
+      setKeyState(a, true);
+    } else if (et === WGPU_EVENT_KEY_UP) {
+      setKeyState(a, false);
+    } else if (et === WGPU_EVENT_MOUSE_MOVE) {
+      setMousePosition(a, b);
+    } else if (et === WGPU_EVENT_MOUSE_DOWN) {
+      setMouseButtonState(a, true);
+    } else if (et === WGPU_EVENT_MOUSE_UP) {
+      setMouseButtonState(a, false);
+    } else if (et === WGPU_EVENT_WHEEL) {
+      setWheel(a * 1.0, b * 1.0);
+    } else if (et === WGPU_EVENT_RESIZE) {
+      if (a > 0) { gWindowW = a; }
+      if (b > 0) { gWindowH = b; }
+    } else if (et === WGPU_EVENT_CHAR) {
+      if (a > 0) { pushInputChars(String.fromCodePoint(a)); }
+    }
+  }
+}
+
 export function stepGame(game: Game, screen: Image): bool {
   const cont = game.update();
   advanceInputFrame();
@@ -2108,7 +2250,17 @@ export function runGameHeadless(game: Game, ticks: int): Image {
 export function runGameWithOptions(game: Game, opts: RunGameOptions?): int {
   initGraphics();
   ensureInputInit();
-  const _unusedOpts = opts;
+  const wantHeadless = opts !== null && opts.headless;
+  let opened = false;
+  if (!wantHeadless) {
+    opened = wgpuWindowOpen(gWindowTitle, gWindowW, gWindowH, gWindowResizable);
+    if (opened) {
+      const ww = wgpuWindowWidth();
+      const wh = wgpuWindowHeight();
+      if (ww > 0) { gWindowW = ww; }
+      if (wh > 0) { gWindowH = wh; }
+    }
+  }
   const frameMs = gTargetTPS > 0 ? (1000 / gTargetTPS) : 16;
   const [lw, lh] = game.layout(gWindowW, gWindowH);
   let sw = lw > 0 ? lw : gWindowW;
@@ -2118,6 +2270,10 @@ export function runGameWithOptions(game: Game, opts: RunGameOptions?): int {
   let cont = true;
   while (cont) {
     const t0 = now();
+    if (opened) {
+      if (!wgpuWindowPoll()) { break; }
+      drainWindowEvents();
+    }
     const [nlw, nlh] = game.layout(gWindowW, gWindowH);
     if (nlw > 0 && nlh > 0 && (nlw !== sw || nlh !== sh)) {
       screen.dispose();
@@ -2126,12 +2282,18 @@ export function runGameWithOptions(game: Game, opts: RunGameOptions?): int {
       screen = newImage(sw, sh);
     }
     cont = stepGame(game, screen);
+    if (opened) {
+      wgpuWindowPresent(screen.id);
+    }
     const dt = now() - t0;
     if (cont && dt < frameMs) {
       sleep(frameMs - dt);
     }
   }
   screen.dispose();
+  if (opened) {
+    wgpuWindowClose();
+  }
   return 0;
 }
 
