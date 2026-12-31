@@ -1,6 +1,6 @@
 [package]
 name = "eriten"
-version = "0.2.1"
+version = "0.3.0"
 entry = "src/lib.ers"
 description = "Ebiten-inspired 2D game engine for ErisScript powered by eris-wgpu (WebGPU)."
 license = "MIT"

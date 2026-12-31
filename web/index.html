@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Eriten v0.3.0 — Web Arcade Demo (eris-wgpu)</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: #09090b;
+      color: #f4f4f5;
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+      padding: 24px;
+      gap: 12px;
+    }
+    header {
+      width: min(800px, 100%);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    h1 { font-size: 16px; margin: 0; font-weight: 600; }
+    .badge {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #18181b;
+      border: 1px solid #27272a;
+      color: #a1a1aa;
+    }
+    canvas {
+      max-width: 100%;
+      height: auto;
+      border-radius: 10px;
+      border: 1px solid #27272a;
+      background: #02040a;
+      display: block;
+    }
+    footer { font-size: 12px; color: #71717a; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Eriten v0.3.0 — Web Arcade Demo</h1>
+    <span id="status" class="badge">Loading arcade_demo.wasm...</span>
+  </header>
+  <canvas id="screen" width="800" height="480"></canvas>
+  <footer id="info">WASD / Arrow keys to move · Space to fire lasers</footer>
+  <script type="module">
+    import { loadErisWgpuApp } from "./eris_wgpu_web.js";
+    const status = document.getElementById("status");
+    const info = document.getElementById("info");
+    const canvas = document.getElementById("screen");
+    try {
+      const app = await loadErisWgpuApp("./arcade_demo.wasm", { canvas });
+      status.textContent = app.runtime.adapterName;
+      let frames = 0, acc = 0;
+      app.step(16.666);
+      app.startLoop((dt, score) => {
+        frames++; acc += dt;
+        if (acc >= 500) {
+          info.textContent = `Backend: ${app.runtime.backend} · ${Math.round((frames * 1000) / acc)} FPS · Score: ${score}`;
+          frames = 0; acc = 0;
+        }
+      });
+    } catch (err) {
+      status.textContent = "Error";
+      info.textContent = String(err);
+      console.error(err);
+    }
+  </script>
+</body>
+</html>

@@ -8,3 +8,4 @@ native/build/
 eris.lock
 .eris/
 /tmp/
+web/*.wasm

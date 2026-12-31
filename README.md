@@ -192,6 +192,20 @@ LD_LIBRARY_PATH="$WGPU_PKG_DIR/prebuilt/linux-x86_64" /tmp/arcade_demo docs/imag
 | `stepGame(game, screen): bool` | 1 フレーム分の update + draw + 入力更新を実行 |
 | `runGameHeadless(game, ticks): Image` | ヘッドレスで指定フレーム実行して最終画像を返す |
 | `runGameWithOptions(game, opts?): int` / `runGame(game): int` | ウィンドウ付きゲームループを実行 |
+| `startWebGame(game, title, width, height): WebGameSession` | ブラウザ `requestAnimationFrame` 向けの非ブロッキング Web セッションを開始 |
+| `tryLoadFontFile(path): GoTextFaceSource?` | 存在・妥当性を検証して TTF フォントを読み込み（未配置時は `null`） |
+
+## Web Support (WebAssembly + WebGPU / Canvas2D)
+
+`eriten` v0.3.0 compiles straight to browser WebAssembly via `eris-wgpu` v0.4.0 (`web/eris_wgpu_web.js`), using non-blocking `requestAnimationFrame` frames via `startWebGame` / `WebGameSession`:
+
+```bash
+bash scripts/build-web.sh          # -> web/arcade_demo.wasm
+node web/test_web.mjs              # automated Node.js test + VFS PNG check
+python3 -m http.server 8080 --directory web
+```
+
+Default font loaders (`loadDefaultSansFont`, `loadDefaultBoldFont`, `loadDefaultMonoFont`, `loadDefaultJapaneseFont`) also check in-memory VFS paths (`fonts/sans.ttf`, `fonts/bold.ttf`, `fonts/mono.ttf`, `fonts/jp.ttf`) first when running in browsers.
 
 ## License / ライセンス
 

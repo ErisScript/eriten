@@ -1,0 +1,268 @@
+// examples/web_arcade_demo.ers — Playable Web (WebGPU / Canvas2D) Arcade Demo on Eriten v0.3.0.
+// Exercises WGSL nebula backdrop shader, ColorM hue-shifted drones, VectorPath starfighter,
+// additive bloom, lasers, keyboard controls (Arrow / WASD + Space), and VFS PNG export.
+
+import {
+  ERITEN_VERSION,
+  BLEND_SOURCE_OVER, BLEND_LIGHTER,
+  FILTER_LINEAR,
+  LINE_CAP_ROUND, LINE_JOIN_ROUND,
+  KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN,
+  KEY_A, KEY_D, KEY_W, KEY_S, KEY_SPACE,
+  Color, rgba,
+  ColorM, DrawImageWithColorMOptions,
+  Shader, newShader, DrawRectShaderOptions,
+  StrokeOptions, VectorPath, fillPath, strokePath,
+  drawRoundedRect, drawFilledCircle, drawLine,
+  debugPrintAtColor,
+  Image, newImage,
+  Game, WebGameSession, startWebGame,
+  adapterInfo,
+  isKeyPressed, isKeyJustPressed,
+} from "../src/lib.ers";
+
+const W: int = 800;
+const H: int = 480;
+
+class Laser {
+  x: float64 = 0.0;
+  y: float64 = 0.0;
+  alive: bool = false;
+  constructor(x: float64, y: float64) {
+    this.x = x;
+    this.y = y;
+    this.alive = true;
+  }
+}
+
+class Drone {
+  x: float64 = 0.0;
+  y: float64 = 0.0;
+  baseX: float64 = 0.0;
+  baseY: float64 = 0.0;
+  hue: float64 = 0.0;
+  phase: float64 = 0.0;
+  alive: bool = true;
+  respawn: int = 0;
+  constructor(x: float64, y: float64, hue: float64, phase: float64) {
+    this.x = x; this.y = y;
+    this.baseX = x; this.baseY = y;
+    this.hue = hue; this.phase = phase;
+  }
+}
+
+function makeBackdropShader(): Shader {
+  const wgsl =
+    "fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {\n" +
+    "  let t = su.u[0].x;\n" +
+    "  var col = mix(vec3<f32>(0.02, 0.04, 0.09), vec3<f32>(0.08, 0.04, 0.14), clamp(uv.y * 1.1, 0.0, 1.0));\n" +
+    "  let d1 = distance(uv, vec2<f32>(0.75 + sin(t * 0.4) * 0.05, 0.32));\n" +
+    "  col = col + vec3<f32>(0.55, 0.09, 0.24) * exp(-d1 * d1 * 7.0) * 0.6;\n" +
+    "  let d2 = distance(uv, vec2<f32>(0.24, 0.64 + cos(t * 0.3) * 0.04));\n" +
+    "  col = col + vec3<f32>(0.10, 0.42, 0.85) * exp(-d2 * d2 * 8.0) * 0.5;\n" +
+    "  return vec4<f32>(col, 1.0);\n" +
+    "}\n";
+  return newShader(wgsl);
+}
+
+function makeDroneSprite(): Image {
+  const img = newImage(64, 64);
+  img.fill(rgba(0, 0, 0, 0));
+  const p = new VectorPath();
+  p.moveTo(32.0, 6.0);
+  p.lineTo(58.0, 32.0);
+  p.lineTo(32.0, 58.0);
+  p.lineTo(6.0, 32.0);
+  p.close();
+  fillPath(img, p, rgba(242, 71, 107, 255), true);
+  const so = new StrokeOptions();
+  so.width = 3.0;
+  so.lineCap = LINE_CAP_ROUND;
+  so.lineJoin = LINE_JOIN_ROUND;
+  strokePath(img, p, so, rgba(255, 217, 230, 242), true);
+  drawFilledCircle(img, 32.0, 32.0, 9.0, rgba(255, 255, 255, 242));
+  return img;
+}
+
+class WebArcadeGame {
+  backdrop: Shader;
+  droneSpr: Image;
+  playerX: float64 = 400.0;
+  playerY: float64 = 385.0;
+  time: float64 = 0.0;
+  score: int = 0;
+  frames: int = 0;
+  cooldown: int = 0;
+  lasers: Laser[] = [];
+  drones: Drone[] = [];
+  adapter: string = "";
+
+  constructor(backdrop: Shader, droneSpr: Image, adapter: string) {
+    this.backdrop = backdrop;
+    this.droneSpr = droneSpr;
+    this.adapter = adapter;
+    for (let i = 0; i < 6; i++) {
+      const x = 120.0 + (i * 1.0) * 112.0;
+      const y = 135.0 + (i % 2 === 0 ? 0.0 : 42.0);
+      this.drones.push(new Drone(x, y, (i * 1.0) * 1.047, (i * 1.0) * 0.9));
+    }
+  }
+
+  update(): bool {
+    this.time = this.time + 0.016666;
+    this.frames = this.frames + 1;
+    if (this.cooldown > 0) { this.cooldown = this.cooldown - 1; }
+
+    const spd = 5.5;
+    if (isKeyPressed(KEY_LEFT) || isKeyPressed(KEY_A)) { this.playerX = this.playerX - spd; }
+    if (isKeyPressed(KEY_RIGHT) || isKeyPressed(KEY_D)) { this.playerX = this.playerX + spd; }
+    if (isKeyPressed(KEY_UP) || isKeyPressed(KEY_W)) { this.playerY = this.playerY - spd; }
+    if (isKeyPressed(KEY_DOWN) || isKeyPressed(KEY_S)) { this.playerY = this.playerY + spd; }
+    if (this.playerX < 40.0) { this.playerX = 40.0; }
+    if (this.playerX > (W - 40) * 1.0) { this.playerX = (W - 40) * 1.0; }
+    if (this.playerY < 240.0) { this.playerY = 240.0; }
+    if (this.playerY > (H - 42) * 1.0) { this.playerY = (H - 42) * 1.0; }
+
+    if ((isKeyPressed(KEY_SPACE) || isKeyJustPressed(KEY_SPACE)) && this.cooldown === 0) {
+      this.lasers.push(new Laser(this.playerX, this.playerY - 22.0));
+      this.cooldown = 7;
+    }
+
+    for (let i = 0; i < this.lasers.length; i++) {
+      const l = this.lasers[i];
+      if (!l.alive) { continue; }
+      l.y = l.y - 11.0;
+      if (l.y < -20.0) { l.alive = false; continue; }
+      for (let d = 0; d < this.drones.length; d++) {
+        const dr = this.drones[d];
+        if (!dr.alive) { continue; }
+        const dx = l.x - dr.x;
+        const dy = l.y - dr.y;
+        if (dx * dx + dy * dy < 32.0 * 32.0) {
+          l.alive = false;
+          dr.alive = false;
+          dr.respawn = 90;
+          this.score = this.score + 100;
+          break;
+        }
+      }
+    }
+
+    for (let d = 0; d < this.drones.length; d++) {
+      const dr = this.drones[d];
+      if (!dr.alive) {
+        dr.respawn = dr.respawn - 1;
+        if (dr.respawn <= 0) { dr.alive = true; }
+        continue;
+      }
+      dr.x = dr.baseX + Math.sin(this.time * 1.6 + dr.phase) * 32.0;
+      dr.y = dr.baseY + Math.cos(this.time * 1.2 + dr.phase) * 18.0;
+    }
+    return true;
+  }
+
+  draw(screen: Image): void {
+    // 1. WGSL nebula backdrop shader
+    const sopt = new DrawRectShaderOptions();
+    sopt.setUniformVec4(0, this.time, W * 1.0, H * 1.0, 0.0);
+    screen.drawRectShader(W, H, this.backdrop, sopt);
+
+    // 2. Perspective grid deck
+    for (let i = 0; i <= 8; i++) {
+      const gx = (i * 100) * 1.0;
+      drawLine(screen, 400.0 + (gx - 400.0) * 0.25, 250.0, gx, H * 1.0, 1.2, rgba(71, 115, 217, 72));
+    }
+    for (let r = 0; r < 5; r++) {
+      const y = 260.0 + ((r * 46) * 1.0) + ((this.time * 40.0) % 46.0);
+      if (y < H * 1.0) {
+        drawLine(screen, 0.0, y, W * 1.0, y, 1.2, rgba(71, 115, 217, 56));
+      }
+    }
+
+    // 3. Hue-shifted drones using 5x4 ColorM
+    for (let d = 0; d < this.drones.length; d++) {
+      const dr = this.drones[d];
+      if (!dr.alive) { continue; }
+      const cm = new ColorM();
+      cm.rotateHue(dr.hue + this.time * 0.4);
+      const opts = new DrawImageWithColorMOptions();
+      opts.geoM.translate(-32.0, -32.0);
+      opts.geoM.rotate(this.time * 0.9 + dr.phase);
+      opts.geoM.scale(0.85, 0.85);
+      opts.geoM.translate(dr.x, dr.y);
+      opts.filter = FILTER_LINEAR;
+      screen.drawImageWithColorM(this.droneSpr, cm, opts);
+    }
+
+    // 4. Lasers
+    for (let i = 0; i < this.lasers.length; i++) {
+      const l = this.lasers[i];
+      if (!l.alive) { continue; }
+      drawLine(screen, l.x, l.y + 12.0, l.x, l.y - 14.0, 4.5, rgba(250, 89, 140, 242));
+      drawLine(screen, l.x, l.y + 8.0, l.x, l.y - 12.0, 2.0, rgba(255, 255, 255, 255));
+    }
+
+    // 5. Starfighter VectorPath + thruster bloom
+    const px = this.playerX;
+    const py = this.playerY;
+    drawFilledCircle(screen, px, py + 24.0, 14.0 + Math.sin(this.time * 18.0) * 3.0, rgba(244, 63, 94, 140));
+    drawFilledCircle(screen, px, py + 21.0, 7.0, rgba(255, 224, 140, 235));
+
+    const ship = new VectorPath();
+    ship.moveTo(px, py - 24.0);
+    ship.lineTo(px + 22.0, py + 16.0);
+    ship.lineTo(px + 6.0, py + 10.0);
+    ship.lineTo(px, py + 18.0);
+    ship.lineTo(px - 6.0, py + 10.0);
+    ship.lineTo(px - 22.0, py + 16.0);
+    ship.close();
+    fillPath(screen, ship, rgba(242, 247, 255, 255), true);
+    const shipStroke = new StrokeOptions();
+    shipStroke.width = 2.0;
+    shipStroke.lineCap = LINE_CAP_ROUND;
+    shipStroke.lineJoin = LINE_JOIN_ROUND;
+    strokePath(screen, ship, shipStroke, rgba(244, 63, 94, 255), true);
+
+    // 6. Telemetry HUD
+    drawRoundedRect(screen, 16.0, 16.0, 440.0, 78.0, 10.0, rgba(10, 15, 30, 214), 1.2, rgba(244, 63, 94, 180));
+    debugPrintAtColor(screen, `ERITEN v${ERITEN_VERSION} WEB ARCADE`, 30.0, 28.0, 1.8, rgba(255, 255, 255, 255));
+    debugPrintAtColor(screen, `SCORE: ${this.score}   FRAME: ${this.frames}`, 30.0, 50.0, 1.4, rgba(250, 140, 173, 255));
+    debugPrintAtColor(screen, `WASD/Arrows: Move  Space: Fire  (${this.adapter})`, 30.0, 70.0, 1.15, rgba(191, 214, 245, 242));
+  }
+
+  layout(outsideWidth: int, outsideHeight: int): [int, int] {
+    return [W, H];
+  }
+}
+
+let gSessions: WebGameSession[] = [];
+let gGames: WebArcadeGame[] = [];
+
+export function web_init(): int {
+  if (gSessions.length > 0) { return 0; }
+  const backdrop = makeBackdropShader();
+  const droneSpr = makeDroneSprite();
+  const game = new WebArcadeGame(backdrop, droneSpr, adapterInfo());
+  gGames.push(game);
+  gSessions.push(startWebGame(game, `Eriten v${ERITEN_VERSION} — Web Arcade Demo`, W, H));
+  return 0;
+}
+
+export function web_frame(dtMs: float64): int {
+  if (gSessions.length === 0) { web_init(); }
+  if (gSessions.length === 0) { return 0; }
+  gSessions[0].stepFrame();
+  return gGames.length > 0 ? gGames[0].score : 0;
+}
+
+export function web_save_png(): int {
+  if (gSessions.length === 0) { return -1; }
+  gSessions[0].screen.savePNG("eriten_web_frame.png");
+  return 0;
+}
+
+export function web_score(): int {
+  return gGames.length > 0 ? gGames[0].score : 0;
+}
+
+function main(): void {}

@@ -75,7 +75,7 @@ import {
   wgpuWindowPresent,
 } from "eris-wgpu";
 
-export const ERITEN_VERSION: string = "0.2.1";
+export const ERITEN_VERSION: string = "0.3.0";
 
 // --- All 13 Ebiten Blend modes ---
 export const BLEND_SOURCE_OVER: int = 0;
@@ -1527,6 +1527,18 @@ export function loadFontFile(path: string): GoTextFaceSource {
   return src;
 }
 
+export function tryLoadFontFile(path: string): GoTextFaceSource? {
+  if (!existsSync(path)) {
+    return null;
+  }
+  const bytes = readFileBytes(path);
+  const src = new GoTextFaceSource(bytes);
+  if (!src.valid) {
+    return null;
+  }
+  return src;
+}
+
 function tryLoadFirstFont(paths: string[]): GoTextFaceSource {
   for (let i = 0; i < paths.length; i++) {
     if (existsSync(paths[i])) {
@@ -1539,6 +1551,7 @@ function tryLoadFirstFont(paths: string[]): GoTextFaceSource {
 
 export function loadDefaultSansFont(): GoTextFaceSource {
   return tryLoadFirstFont([
+    "fonts/sans.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
@@ -1550,6 +1563,7 @@ export function loadDefaultSansFont(): GoTextFaceSource {
 
 export function loadDefaultBoldFont(): GoTextFaceSource {
   return tryLoadFirstFont([
+    "fonts/bold.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
     "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
@@ -1561,6 +1575,7 @@ export function loadDefaultBoldFont(): GoTextFaceSource {
 
 export function loadDefaultMonoFont(): GoTextFaceSource {
   return tryLoadFirstFont([
+    "fonts/mono.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
     "/usr/share/fonts/truetype/freefont/FreeMono.ttf",
@@ -1571,6 +1586,7 @@ export function loadDefaultMonoFont(): GoTextFaceSource {
 
 export function loadDefaultJapaneseFont(): GoTextFaceSource {
   return tryLoadFirstFont([
+    "fonts/jp.ttf",
     "/usr/share/fonts/opentype/ipafont-gothic/ipagp.ttf",
     "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
     "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
@@ -2299,4 +2315,68 @@ export function runGameWithOptions(game: Game, opts: RunGameOptions?): int {
 
 export function runGame(game: Game): int {
   return runGameWithOptions(game, null);
+}
+
+export class WebGameSession {
+  game: Game;
+  screen: Image;
+  sw: int;
+  sh: int;
+  opened: bool;
+
+  constructor(game: Game, screen: Image, sw: int, sh: int, opened: bool) {
+    this.game = game;
+    this.screen = screen;
+    this.sw = sw;
+    this.sh = sh;
+    this.opened = opened;
+  }
+
+  stepFrame(): bool {
+    if (this.opened) {
+      if (!wgpuWindowPoll()) {
+        return false;
+      }
+      drainWindowEvents();
+    }
+    const [nlw, nlh] = this.game.layout(gWindowW, gWindowH);
+    if (nlw > 0 && nlh > 0 && (nlw !== this.sw || nlh !== this.sh)) {
+      this.screen.dispose();
+      this.sw = nlw;
+      this.sh = nlh;
+      this.screen = newImage(this.sw, this.sh);
+    }
+    const cont = stepGame(this.game, this.screen);
+    if (this.opened) {
+      wgpuWindowPresent(this.screen.id);
+    }
+    return cont;
+  }
+
+  dispose(): void {
+    this.screen.dispose();
+    if (this.opened) {
+      wgpuWindowClose();
+      this.opened = false;
+    }
+  }
+}
+
+export function startWebGame(game: Game, title: string, width: int, height: int): WebGameSession {
+  initGraphics();
+  ensureInputInit();
+  setWindowTitle(title);
+  setWindowSize(width, height);
+  const opened = wgpuWindowOpen(gWindowTitle, gWindowW, gWindowH, gWindowResizable);
+  if (opened) {
+    const ww = wgpuWindowWidth();
+    const wh = wgpuWindowHeight();
+    if (ww > 0) { gWindowW = ww; }
+    if (wh > 0) { gWindowH = wh; }
+  }
+  const [lw, lh] = game.layout(gWindowW, gWindowH);
+  const sw = lw > 0 ? lw : gWindowW;
+  const sh = lh > 0 ? lh : gWindowH;
+  const screen = newImage(sw, sh);
+  return new WebGameSession(game, screen, sw, sh, opened);
 }
