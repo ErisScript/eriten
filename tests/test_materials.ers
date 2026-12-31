@@ -1,0 +1,138 @@
+// Eriten WGSL materials tests — uniform packing, built-in effects
+// (tint / flash / grayscale / invert / dissolve), a custom material,
+// and the draw helper's disposed-material guard. GPU: initGraphics first.
+
+import {
+  BLEND_COPY,
+  rgba,
+  Image, newImage,
+  Material, newMaterial,
+  materialTint, materialFlash, materialGrayscale, materialInvert, materialDissolve,
+  DrawImageWithMaterialOptions, drawImageWithMaterial,
+  initGraphics, shutdownGraphics,
+} from "../src/lib.ers";
+
+let passed: int = 0;
+
+function assertTrue(cond: bool, msg: string): void {
+  if (!cond) { throw new Error(`ASSERT FAIL: ${msg}`); }
+  passed = passed + 1;
+}
+
+function assertNear(actual: float64, expected: float64, eps: float64, msg: string): void {
+  if (Math.abs(actual - expected) > eps) {
+    throw new Error(`ASSERT FAIL: ${msg} (got ${actual}, expected ${expected})`);
+  }
+  passed = passed + 1;
+}
+
+function assertPx(img: Image, x: int, y: int, r: int, g: int, b: int, a: int, tol: int, msg: string): void {
+  const p = img.at(x, y);
+  if (Math.abs(p.r - r) > tol || Math.abs(p.g - g) > tol || Math.abs(p.b - b) > tol || Math.abs(p.a - a) > tol) {
+    throw new Error(`ASSERT FAIL: ${msg} (got ${p.r},${p.g},${p.b},${p.a}, expected ~${r},${g},${b},${a})`);
+  }
+  passed = passed + 1;
+}
+
+function filledDst(w: int, h: int): Image {
+  const d = newImage(w, h);
+  d.fill(rgba(0, 0, 0, 255));
+  return d;
+}
+
+function copyOpts(): DrawImageWithMaterialOptions {
+  const o = new DrawImageWithMaterialOptions();
+  o.blendMode = BLEND_COPY;
+  return o;
+}
+
+initGraphics();
+
+// --- uniform packing (CPU) ---
+const pack = newMaterial("fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {\n  return vec4<f32>(1.0, 1.0, 1.0, 1.0);\n}\n");
+pack.setUniformVec4(2, 1.0, 2.0, 3.0, 4.0);
+assertNear(pack.uniforms[8], 1.0, 0.000001, "pack slot2 x");
+assertNear(pack.uniforms[9], 2.0, 0.000001, "pack slot2 y");
+assertNear(pack.uniforms[10], 3.0, 0.000001, "pack slot2 z");
+assertNear(pack.uniforms[11], 4.0, 0.000001, "pack slot2 w");
+pack.setUniformFloat(0, 2, 7.0);
+assertNear(pack.uniforms[2], 7.0, 0.000001, "pack float component");
+pack.setUniformColor(1, rgba(255, 0, 0, 255));
+assertNear(pack.uniforms[4], 1.0, 0.000001, "pack color r");
+assertNear(pack.uniforms[5], 0.0, 0.000001, "pack color g");
+assertNear(pack.uniforms[7], 1.0, 0.000001, "pack color a");
+pack.setUniformVec4(9, 9.0, 9.0, 9.0, 9.0);
+assertTrue(pack.uniforms.length === 32, "out-of-range slot is ignored");
+pack.dispose();
+
+// --- tint ---
+const srcA = newImage(8, 8);
+srcA.fill(rgba(200, 100, 50, 255));
+const tint = materialTint();
+tint.setUniformColor(0, rgba(128, 255, 255, 255));
+const dstA = filledDst(8, 8);
+drawImageWithMaterial(dstA, srcA, tint, copyOpts());
+assertPx(dstA, 4, 4, 100, 100, 50, 255, 4, "tint scales red channel by 128/255");
+tint.dispose();
+
+// --- flash ---
+const flash = materialFlash();
+const dstF0 = filledDst(8, 8);
+drawImageWithMaterial(dstF0, srcA, flash, copyOpts());
+assertPx(dstF0, 4, 4, 200, 100, 50, 255, 3, "flash amount 0 keeps source");
+flash.setUniformVec4(0, 1.0, 1.0, 1.0, 1.0);
+const dstF1 = filledDst(8, 8);
+drawImageWithMaterial(dstF1, srcA, flash, copyOpts());
+assertPx(dstF1, 4, 4, 255, 255, 255, 255, 3, "flash amount 1 is full white");
+flash.dispose();
+
+// --- grayscale ---
+const srcR = newImage(8, 8);
+srcR.fill(rgba(255, 0, 0, 255));
+const gray = materialGrayscale();
+const dstG = filledDst(8, 8);
+drawImageWithMaterial(dstG, srcR, gray, copyOpts());
+assertPx(dstG, 4, 4, 76, 76, 76, 255, 5, "grayscale of pure red is luminance 76");
+gray.dispose();
+
+// --- invert ---
+const srcI = newImage(8, 8);
+srcI.fill(rgba(10, 200, 90, 255));
+const inv = materialInvert();
+const dstI = filledDst(8, 8);
+drawImageWithMaterial(dstI, srcI, inv, copyOpts());
+assertPx(dstI, 4, 4, 245, 55, 165, 255, 3, "invert flips channels");
+inv.dispose();
+
+// --- dissolve extremes are deterministic (noise is in [0,1)) ---
+const dis = materialDissolve();
+const dstD0 = filledDst(8, 8);
+drawImageWithMaterial(dstD0, srcA, dis, copyOpts());
+assertPx(dstD0, 4, 4, 200, 100, 50, 255, 3, "dissolve threshold 0 keeps source");
+dis.setUniformVec4(0, 2.0, 1.0, 1.0, 0.0);
+const dstD1 = filledDst(8, 8);
+drawImageWithMaterial(dstD1, srcA, dis, copyOpts());
+assertPx(dstD1, 4, 4, 0, 0, 0, 0, 0, "dissolve threshold 2 removes everything");
+dis.dispose();
+
+// --- custom material through the same helper ---
+const custom = newMaterial("fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {\n  return vec4<f32>(su.u[0].x, su.u[0].y, su.u[0].z, 1.0);\n}\n");
+custom.setUniformVec4(0, 0.25, 0.5, 0.75, 1.0);
+const dstC = filledDst(8, 8);
+drawImageWithMaterial(dstC, srcA, custom, copyOpts());
+assertPx(dstC, 4, 4, 64, 128, 191, 255, 5, "custom material uniform color");
+custom.dispose();
+
+// --- disposed material draws nothing ---
+const dead = materialTint();
+dead.dispose();
+const dstX = filledDst(8, 8);
+drawImageWithMaterial(dstX, srcA, dead, copyOpts());
+assertPx(dstX, 4, 4, 0, 0, 0, 255, 0, "disposed material is a no-op");
+
+srcA.dispose(); srcR.dispose(); srcI.dispose();
+dstA.dispose(); dstF0.dispose(); dstF1.dispose(); dstG.dispose();
+dstI.dispose(); dstD0.dispose(); dstD1.dispose(); dstC.dispose(); dstX.dispose();
+shutdownGraphics();
+
+console.log(`ALL OK (${passed} assertions)`);
