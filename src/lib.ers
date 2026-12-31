@@ -32,6 +32,8 @@ import {
   wgpuShutdown,
   wgpuPrintAdapter,
   wgpuAdapterInfo,
+  wgpuIsWeb,
+  wgpuWebSetFrame,
   wgpuFlush,
   wgpuDrawCallCount,
   wgpuResetDrawCallCount,
@@ -2267,6 +2269,14 @@ export function runGameWithOptions(game: Game, opts: RunGameOptions?): int {
   initGraphics();
   ensureInputInit();
   const wantHeadless = opts !== null && opts.headless;
+  if (!wantHeadless && wgpuIsWeb()) {
+    // Web: cannot block. Register the per-frame callback driven by requestAnimationFrame and return.
+    const sess = startWebGame(game, gWindowTitle, gWindowW, gWindowH);
+    wgpuWebSetFrame((dtMs: float64): int => {
+      return sess.stepFrame() ? 1 : 0;
+    });
+    return 0;
+  }
   let opened = false;
   if (!wantHeadless) {
     opened = wgpuWindowOpen(gWindowTitle, gWindowW, gWindowH, gWindowResizable);

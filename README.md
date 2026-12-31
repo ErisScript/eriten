@@ -210,3 +210,8 @@ Default font loaders (`loadDefaultSansFont`, `loadDefaultBoldFont`, `loadDefault
 ## License / ライセンス
 
 MIT — Copyright (c) 2026 ErisScript Organization
+
+### Same code on desktop and Web
+
+`runGame(game)` blocks on desktop and, on the Web, registers the frame callback and returns (see `examples/web_arcade_demo.ers`:
+a plain `main()` + `main();`). Requires eris-wgpu 0.4.0 and ErisScript >= v1.4.3.

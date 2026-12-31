@@ -16,7 +16,7 @@ import {
   drawRoundedRect, drawFilledCircle, drawLine,
   debugPrintAtColor,
   Image, newImage,
-  Game, WebGameSession, startWebGame,
+  Game, runGame, setWindowTitle, setWindowSize,
   adapterInfo,
   isKeyPressed, isKeyJustPressed,
 } from "../src/lib.ers";
@@ -83,6 +83,8 @@ function makeDroneSprite(): Image {
   drawFilledCircle(img, 32.0, 32.0, 9.0, rgba(255, 255, 255, 242));
   return img;
 }
+
+let gLastScreens: Image[] = [];
 
 class WebArcadeGame {
   backdrop: Shader;
@@ -162,6 +164,7 @@ class WebArcadeGame {
   }
 
   draw(screen: Image): void {
+    gLastScreens = [screen];
     // 1. WGSL nebula backdrop shader
     const sopt = new DrawRectShaderOptions();
     sopt.setUniformVec4(0, this.time, W * 1.0, H * 1.0, 0.0);
@@ -235,29 +238,23 @@ class WebArcadeGame {
   }
 }
 
-let gSessions: WebGameSession[] = [];
 let gGames: WebArcadeGame[] = [];
 
-export function web_init(): int {
-  if (gSessions.length > 0) { return 0; }
+// Identical entry point for desktop and Web: `runGame` blocks on desktop and, on the Web,
+// registers the per-frame callback (driven by requestAnimationFrame) and returns immediately.
+function main(): void {
   const backdrop = makeBackdropShader();
   const droneSpr = makeDroneSprite();
   const game = new WebArcadeGame(backdrop, droneSpr, adapterInfo());
   gGames.push(game);
-  gSessions.push(startWebGame(game, `Eriten v${ERITEN_VERSION} — Web Arcade Demo`, W, H));
-  return 0;
-}
-
-export function web_frame(dtMs: float64): int {
-  if (gSessions.length === 0) { web_init(); }
-  if (gSessions.length === 0) { return 0; }
-  gSessions[0].stepFrame();
-  return gGames.length > 0 ? gGames[0].score : 0;
+  setWindowTitle(`Eriten v${ERITEN_VERSION} — Arcade Demo`);
+  setWindowSize(W, H);
+  runGame(game);
 }
 
 export function web_save_png(): int {
-  if (gSessions.length === 0) { return -1; }
-  gSessions[0].screen.savePNG("eriten_web_frame.png");
+  if (gLastScreens.length === 0) { return -1; }
+  gLastScreens[0].savePNG("eriten_web_frame.png");
   return 0;
 }
 
@@ -265,4 +262,4 @@ export function web_score(): int {
   return gGames.length > 0 ? gGames[0].score : 0;
 }
 
-function main(): void {}
+main();
