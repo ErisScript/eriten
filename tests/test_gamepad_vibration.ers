@@ -1,0 +1,94 @@
+// Eriten gamepad vibration tests — timed strong/weak effects, countdown
+// at the target TPS, clamping, replacement, stop, and disconnect clearing.
+// Pure CPU: no graphics init needed. TPS is set to 50 so each frame is
+// exactly 20 ms and frame counts are exact.
+
+import {
+  setTPS,
+  setGamepadConnected,
+  vibrateGamepad, stopGamepadVibration, gamepadVibration, isGamepadVibrating,
+  advanceInputFrame,
+} from "../src/lib.ers";
+
+let passed: int = 0;
+
+function assertTrue(cond: bool, msg: string): void {
+  if (!cond) { throw new Error(`ASSERT FAIL: ${msg}`); }
+  passed = passed + 1;
+}
+
+function assertNear(actual: float64, expected: float64, eps: float64, msg: string): void {
+  if (Math.abs(actual - expected) > eps) {
+    throw new Error(`ASSERT FAIL: ${msg} (got ${actual}, expected ${expected})`);
+  }
+  passed = passed + 1;
+}
+
+function assertVib(id: int, strong: float64, weak: float64, msg: string): void {
+  const [s, w] = gamepadVibration(id);
+  assertNear(s, strong, 0.000001, `${msg} (strong)`);
+  assertNear(w, weak, 0.000001, `${msg} (weak)`);
+}
+
+setTPS(50);
+
+// --- idle state ---
+assertVib(0, 0.0, 0.0, "pad 0 idle");
+assertTrue(!isGamepadVibrating(0), "pad 0 not vibrating when idle");
+
+// --- basic timed effect: 500 ms at 50 TPS = 25 frames ---
+vibrateGamepad(0, 500.0, 0.8, 0.4);
+assertVib(0, 0.8, 0.4, "pad 0 vibrating with set magnitudes");
+assertTrue(isGamepadVibrating(0), "pad 0 is vibrating");
+for (let i = 0; i < 24; i++) { advanceInputFrame(); }
+assertVib(0, 0.8, 0.4, "pad 0 still active at 480 ms");
+assertTrue(isGamepadVibrating(0), "pad 0 vibrating at 480 ms");
+advanceInputFrame();
+assertVib(0, 0.0, 0.0, "pad 0 expired at 500 ms");
+assertTrue(!isGamepadVibrating(0), "pad 0 not vibrating after expiry");
+
+// --- magnitudes clamp to [0, 1] ---
+vibrateGamepad(1, 100.0, 2.0, -1.0);
+assertVib(1, 1.0, 0.0, "magnitudes clamp to [0,1]");
+assertTrue(isGamepadVibrating(1), "pad 1 vibrating with clamped strong");
+stopGamepadVibration(1);
+
+// --- zero duration / zero magnitudes never start ---
+vibrateGamepad(1, 0.0, 1.0, 1.0);
+assertTrue(!isGamepadVibrating(1), "zero duration does not vibrate");
+vibrateGamepad(1, 100.0, 0.0, 0.0);
+assertTrue(!isGamepadVibrating(1), "zero magnitudes do not vibrate");
+
+// --- stop clears immediately ---
+vibrateGamepad(2, 1000.0, 0.5, 0.5);
+assertTrue(isGamepadVibrating(2), "pad 2 vibrating before stop");
+stopGamepadVibration(2);
+assertVib(2, 0.0, 0.0, "pad 2 cleared by stop");
+assertTrue(!isGamepadVibrating(2), "pad 2 not vibrating after stop");
+
+// --- a new call replaces the running effect ---
+vibrateGamepad(0, 1000.0, 0.5, 0.5);
+vibrateGamepad(0, 40.0, 1.0, 1.0);
+assertVib(0, 1.0, 1.0, "replacement magnitudes win");
+advanceInputFrame();
+assertTrue(isGamepadVibrating(0), "replacement active at 20 ms");
+advanceInputFrame();
+assertTrue(!isGamepadVibrating(0), "replacement expired at 40 ms");
+
+// --- disconnect clears the effect ---
+setGamepadConnected(3, true);
+vibrateGamepad(3, 1000.0, 0.7, 0.7);
+assertTrue(isGamepadVibrating(3), "pad 3 vibrating while connected");
+setGamepadConnected(3, false);
+assertVib(3, 0.0, 0.0, "pad 3 cleared on disconnect");
+assertTrue(!isGamepadVibrating(3), "pad 3 not vibrating after disconnect");
+
+// --- invalid ids are safe no-ops ---
+vibrateGamepad(99, 100.0, 1.0, 1.0);
+vibrateGamepad(-1, 100.0, 1.0, 1.0);
+stopGamepadVibration(99);
+assertVib(99, 0.0, 0.0, "invalid id reads zero");
+assertTrue(!isGamepadVibrating(99), "invalid id not vibrating");
+assertTrue(!isGamepadVibrating(-1), "negative id not vibrating");
+
+console.log(`ALL OK (${passed} assertions)`);
