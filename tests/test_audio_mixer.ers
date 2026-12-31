@@ -1,0 +1,172 @@
+// Eriten mixer / spatial audio tests — equal-power pan law, distance
+// attenuation, master volume, bus gain staging, stereo mixdown, and
+// spatial player placement. Pure CPU: no graphics init needed.
+
+import {
+  newAudioContext, spatialAttenuation, spatialPanOffset, panGains,
+} from "../src/lib.ers";
+
+let passed: int = 0;
+
+function assertTrue(cond: bool, msg: string): void {
+  if (!cond) { throw new Error(`ASSERT FAIL: ${msg}`); }
+  passed = passed + 1;
+}
+
+function assertEqInt(actual: int, expected: int, msg: string): void {
+  if (actual !== expected) {
+    throw new Error(`ASSERT FAIL: ${msg} (got ${actual}, expected ${expected})`);
+  }
+  passed = passed + 1;
+}
+
+function assertNear(actual: float64, expected: float64, eps: float64, msg: string): void {
+  if (Math.abs(actual - expected) > eps) {
+    throw new Error(`ASSERT FAIL: ${msg} (got ${actual}, expected ${expected})`);
+  }
+  passed = passed + 1;
+}
+
+function constPcm(value: float64, n: int): float64[] {
+  const out: float64[] = [];
+  for (let i = 0; i < n; i++) { out.push(value); }
+  return out;
+}
+
+// --- pan law (equal power) ---
+const [cl, cr] = panGains(0.0);
+assertNear(cl, 0.7071067811865476, 0.000001, "pan center left");
+assertNear(cr, 0.7071067811865476, 0.000001, "pan center right");
+const [ll, lr] = panGains(-1.0);
+assertNear(ll, 1.0, 0.000001, "pan hard-left left");
+assertNear(lr, 0.0, 0.000001, "pan hard-left right");
+const [rl, rr] = panGains(1.0);
+assertNear(rl, 0.0, 0.000001, "pan hard-right left");
+assertNear(rr, 1.0, 0.000001, "pan hard-right right");
+const [xl, xr] = panGains(5.0);
+assertNear(xl, 0.0, 0.000001, "pan clamps above 1 (left)");
+assertNear(xr, 1.0, 0.000001, "pan clamps above 1 (right)");
+
+// --- distance attenuation ---
+assertNear(spatialAttenuation(0.5, 1.0, 100.0), 1.0, 0.000001, "atten inside ref");
+assertNear(spatialAttenuation(1.0, 1.0, 100.0), 1.0, 0.000001, "atten at ref");
+assertNear(spatialAttenuation(2.0, 1.0, 100.0), 0.5, 0.000001, "atten at 2x ref");
+assertNear(spatialAttenuation(4.0, 1.0, 100.0), 0.25, 0.000001, "atten at 4x ref");
+assertNear(spatialAttenuation(150.0, 1.0, 100.0), 0.0, 0.000001, "atten past max distance");
+assertNear(spatialAttenuation(1000.0, 1.0, 0.0), 0.001, 0.000001, "atten no cutoff when max is 0");
+
+// --- spatial pan offset ---
+assertNear(spatialPanOffset(10.0, 10.0, 1.0), 1.0, 0.000001, "spatial pan full right");
+assertNear(spatialPanOffset(-10.0, 10.0, 1.0), -1.0, 0.000001, "spatial pan full left");
+assertNear(spatialPanOffset(0.0, 10.0, 1.0), 0.0, 0.000001, "spatial pan centered");
+assertNear(spatialPanOffset(5.0, 10.0, 1.0), 0.5, 0.000001, "spatial pan half right");
+assertNear(spatialPanOffset(3.0, 0.5, 1.0), 1.0, 0.000001, "spatial pan clamps inside ref distance");
+
+// --- player pan clamping ---
+const ctxA = newAudioContext(44100);
+const pp = ctxA.newPlayer(constPcm(0.5, 8));
+pp.setPan(2.0);
+assertNear(pp.pan(), 1.0, 0.000001, "player pan clamps to 1");
+pp.setPan(-2.0);
+assertNear(pp.pan(), -1.0, 0.000001, "player pan clamps to -1");
+pp.setPan(0.25);
+assertNear(pp.pan(), 0.25, 0.000001, "player pan stores value");
+
+// --- mono mixdown: master volume + unchanged defaults ---
+const ctxB = newAudioContext(44100);
+const pm = ctxB.newPlayer(constPcm(0.5, 8));
+pm.play();
+const monoDefault = ctxB.mixFrames(4);
+assertNear(monoDefault[0], 0.5, 0.000001, "mono mix default gain");
+ctxB.setMasterVolume(0.5);
+assertNear(ctxB.masterVolume(), 0.5, 0.000001, "master volume stored");
+pm.pause();
+const pm2 = ctxB.newPlayer(constPcm(0.5, 8));
+pm2.play();
+const monoMaster = ctxB.mixFrames(4);
+assertNear(monoMaster[0], 0.25, 0.000001, "mono mix respects master volume");
+
+// --- stereo mixdown: center / left / right ---
+const ctxC = newAudioContext(44100);
+const pc = ctxC.newPlayer(constPcm(1.0, 8));
+pc.play();
+const stC = ctxC.mixStereoFrames(2);
+assertEqInt(stC.length, 4, "stereo frames are interleaved pairs");
+assertNear(stC[0], 0.7071067811865476, 0.000001, "stereo center left");
+assertNear(stC[1], 0.7071067811865476, 0.000001, "stereo center right");
+
+const ctxD = newAudioContext(44100);
+const pl = ctxD.newPlayer(constPcm(1.0, 8));
+pl.setPan(-1.0);
+pl.play();
+const stL = ctxD.mixStereoFrames(2);
+assertNear(stL[0], 1.0, 0.000001, "stereo hard-left left");
+assertNear(stL[1], 0.0, 0.000001, "stereo hard-left right");
+
+const ctxE = newAudioContext(44100);
+const pr = ctxE.newPlayer(constPcm(1.0, 8));
+pr.setPan(1.0);
+pr.play();
+const stR = ctxE.mixStereoFrames(2);
+assertNear(stR[0], 0.0, 0.000001, "stereo hard-right left");
+assertNear(stR[1], 1.0, 0.000001, "stereo hard-right right");
+
+// --- bus gain staging ---
+const ctxF = newAudioContext(44100);
+const bus = ctxF.newBus("sfx");
+bus.setVolume(0.5);
+const pb = ctxF.newPlayerOnBus(constPcm(0.5, 8), bus);
+pb.play();
+const monoBus = ctxF.mixFrames(2);
+assertNear(monoBus[0], 0.25, 0.000001, "bus volume scales mono mix");
+pb.pause();
+bus.setPan(1.0);
+const pb2 = ctxF.newPlayerOnBus(constPcm(1.0, 8), bus);
+pb2.play();
+const stBus = ctxF.mixStereoFrames(1);
+assertNear(stBus[1], 0.5, 0.000001, "bus pan + volume in stereo mix");
+assertNear(stBus[0], 0.0, 0.000001, "bus pan leaves left silent");
+
+// --- spatial players ---
+const ctxG = newAudioContext(44100);
+ctxG.setListenerPosition(0.0, 0.0);
+ctxG.setAttenuation(1.0, 100.0);
+const ps = ctxG.newPlayer(constPcm(1.0, 8));
+ps.setSpatialEnabled(true);
+ps.setPosition(2.0, 0.0);
+ps.play();
+const stS = ctxG.mixStereoFrames(1);
+assertNear(stS[1], 0.5, 0.000001, "spatial: 2x ref distance right gain 0.5");
+assertNear(stS[0], 0.0, 0.000001, "spatial: 2x ref distance pans fully right");
+
+const ctxH = newAudioContext(44100);
+ctxH.setListenerPosition(10.0, 10.0);
+ctxH.setAttenuation(1.0, 100.0);
+const ph = ctxH.newPlayer(constPcm(1.0, 8));
+ph.setSpatialEnabled(true);
+ph.setPosition(10.0, 10.0);
+ph.play();
+const stH = ctxH.mixStereoFrames(1);
+assertNear(stH[0], 0.7071067811865476, 0.000001, "spatial: at listener, full gain center L");
+assertNear(stH[1], 0.7071067811865476, 0.000001, "spatial: at listener, full gain center R");
+
+const ctxI = newAudioContext(44100);
+ctxI.setAttenuation(1.0, 100.0);
+const pi2 = ctxI.newPlayer(constPcm(1.0, 8));
+pi2.setSpatialEnabled(true);
+pi2.setPosition(500.0, 0.0);
+pi2.play();
+const stI = ctxI.mixStereoFrames(1);
+assertNear(stI[0], 0.0, 0.000001, "spatial: beyond max distance silent L");
+assertNear(stI[1], 0.0, 0.000001, "spatial: beyond max distance silent R");
+
+// --- stereo stream end behavior matches mono ---
+const ctxJ = newAudioContext(44100);
+const pj = ctxJ.newPlayer(constPcm(1.0, 2));
+pj.play();
+const stJ = ctxJ.mixStereoFrames(4);
+assertEqInt(stJ.length, 8, "stereo mix length for 4 frames");
+assertTrue(!pj.isPlaying(), "player stops at end of stream in stereo mix");
+assertNear(stJ[6], 0.0, 0.000001, "frames past stream end are silent");
+
+console.log(`ALL OK (${passed} assertions)`);
