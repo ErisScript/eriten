@@ -65,6 +65,37 @@ function tagMatches(d: uint8[], off: int, a: int, b: int, c: int, e: int): bool 
   return u8At(d, off) === a && u8At(d, off + 1) === b && u8At(d, off + 2) === c && u8At(d, off + 3) === e;
 }
 
+// Choose a face offset inside a TrueType Collection ('ttcf'): prefer a face whose
+// name table carries Japanese language records (Windows lang 0x0411, Mac lang 11),
+// otherwise fall back to the first face.
+function pickTtcFace(d: uint8[], numFonts: int): int {
+  const first = u32(d, 12);
+  for (let f = 0; f < numFonts; f++) {
+    const faceOff = u32(d, 12 + f * 4);
+    if (faceOff + 12 > d.length) { continue; }
+    const numTables = u16(d, faceOff + 4);
+    for (let i = 0; i < numTables; i++) {
+      const rec = faceOff + 12 + i * 16;
+      if (rec + 16 > d.length) { break; }
+      if (!tagMatches(d, rec, 110, 97, 109, 101)) { continue; } // name
+      const nameOff = u32(d, rec + 8);
+      if (nameOff + 6 > d.length) { break; }
+      const count = u16(d, nameOff + 2);
+      for (let n = 0; n < count; n++) {
+        const nr = nameOff + 6 + n * 12;
+        if (nr + 12 > d.length) { break; }
+        const plat = u16(d, nr);
+        const lang = u16(d, nr + 4);
+        if ((plat === 3 && lang === 1041) || (plat === 1 && lang === 11)) {
+          return faceOff;
+        }
+      }
+      break;
+    }
+  }
+  return first;
+}
+
 class EdgeSeg {
   x0: float64 = 0.0;
   y0: float64 = 0.0;
@@ -109,13 +140,24 @@ export class TtfFont {
   constructor(bytes: uint8[]) {
     this.data = bytes;
     if (bytes.length < 12) { return; }
-    const numTables = u16(bytes, 4);
+    // A TrueType Collection ('ttcf', e.g. C:/Windows/Fonts/msgothic.ttc) packs
+    // several faces in one file. Each face has its own SFNT table directory,
+    // while the table offsets stored in that directory stay absolute from the
+    // start of the file, so only the directory location moves.
+    let sfntOff = 0;
+    if (tagMatches(bytes, 0, 116, 116, 99, 102)) { // ttcf
+      const numFonts = u32(bytes, 8);
+      if (numFonts <= 0) { return; }
+      sfntOff = pickTtcFace(bytes, numFonts);
+      if (sfntOff + 12 > bytes.length) { return; }
+    }
+    const numTables = u16(bytes, sfntOff + 4);
     let headOff = 0;
     let hheaOff = 0;
     let maxpOff = 0;
 
     for (let i = 0; i < numTables; i++) {
-      const rec = 12 + i * 16;
+      const rec = sfntOff + 12 + i * 16;
       if (rec + 16 > bytes.length) { break; }
       const tOff = u32(bytes, rec + 8);
       if (tagMatches(bytes, rec, 104, 101, 97, 100)) { headOff = tOff; }       // head
