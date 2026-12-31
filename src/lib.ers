@@ -1262,6 +1262,100 @@ export function flush(): void {
   wgpuFlush();
 }
 
+// --- Sprite animation ---
+// Frame-strip animation over a sprite sheet: frames are laid out row-major
+// (columns derived from the sheet width), advanced by accumulated delta
+// time, with looping or clamp-and-finish playback.
+
+export class SpriteAnimation {
+  sheet: Image;
+  frameW: int;
+  frameH: int;
+  frameCount: int;
+  columns: int;
+  frameDuration: float64;
+  loop: bool = true;
+  playing: bool = true;
+  elapsed: float64 = 0.0;
+  current: int = 0;
+  finished: bool = false;
+
+  constructor(sheet: Image, frameW: int, frameH: int, frameCount: int, frameDuration: float64) {
+    this.sheet = sheet;
+    this.frameW = frameW > 0 ? frameW : sheet.width();
+    this.frameH = frameH > 0 ? frameH : sheet.height();
+    this.frameCount = frameCount > 0 ? frameCount : 1;
+    this.frameDuration = frameDuration > 0.0 ? frameDuration : 0.1;
+    const cols = this.frameW > 0 ? sheet.width() / this.frameW : 1;
+    this.columns = cols > 0 ? cols : 1;
+  }
+
+  frameRect(index: int): Rect {
+    let i = index;
+    if (i < 0) { i = 0; }
+    if (i >= this.frameCount) { i = this.frameCount - 1; }
+    const col = i % this.columns;
+    const row = i / this.columns;
+    return new Rect(col * this.frameW, row * this.frameH, this.frameW, this.frameH);
+  }
+
+  currentFrame(): Image {
+    return this.sheet.subImage(this.frameRect(this.current));
+  }
+
+  advance(): void {
+    if (this.current + 1 >= this.frameCount) {
+      if (this.loop) {
+        this.current = 0;
+      } else {
+        this.current = this.frameCount - 1;
+        this.finished = true;
+      }
+    } else {
+      this.current += 1;
+    }
+  }
+
+  update(dt: float64): void {
+    if (!this.playing || this.finished || dt <= 0.0) { return; }
+    this.elapsed += dt;
+    while (this.elapsed >= this.frameDuration) {
+      this.elapsed -= this.frameDuration;
+      this.advance();
+      if (this.finished) {
+        this.elapsed = 0.0;
+        break;
+      }
+    }
+  }
+
+  play(): void { this.playing = true; }
+  pause(): void { this.playing = false; }
+
+  reset(): void {
+    this.current = 0;
+    this.elapsed = 0.0;
+    this.finished = false;
+  }
+
+  setFrame(index: int): void {
+    let i = index;
+    if (i < 0) { i = 0; }
+    if (i >= this.frameCount) { i = this.frameCount - 1; }
+    this.current = i;
+    this.elapsed = 0.0;
+    this.finished = false;
+  }
+
+  draw(dst: Image, opts: DrawImageOptions?): void {
+    dst.drawImage(this.currentFrame(), opts);
+  }
+}
+
+export function newSpriteAnimation(sheet: Image, frameW: int, frameH: int, frameCount: int, fps: float64): SpriteAnimation {
+  return new SpriteAnimation(sheet, frameW, frameH, frameCount, fps > 0.0 ? 1.0 / fps : 0.1);
+}
+
 // --- vector: VectorPath tessellation + SDF helpers ---
 class SubPath {
   xs: float64[] = [];
