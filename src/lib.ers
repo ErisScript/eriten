@@ -10,10 +10,14 @@
 //   - input / inpututil: Keyboard, Mouse, Wheel, Touch, Gamepad with edge/duration tracking
 //   - gamepad vibration: timed strong/weak actuator state, host-polled
 //   - audio / audio/wav: AudioContext, AudioPlayer, 16-bit WAV encode/decode, procedural SFX
+//   - audio mixer: stereo mixdown, per-player pan, buses, master volume, spatial attenuation
 //   - ebitenutil: debugPrint, debugPrintAt, debugPrintAtColor, saveImageAsPNG
+//   - materials: Kage-style WGSL Material (uniform slots, built-in effects)
+//   - tiled: Tiled JSON map loader (orthogonal, array/base64 layer encodings)
 
 import { existsSync, readFileBytes } from "std:fs";
 import { toU8 } from "std:bytes";
+import { parse } from "std:json";
 import { now, sleep } from "std:time";
 import { writePngRgba, decodePngRgba } from "./png.ers";
 import { TtfFont, RasterGlyph, floorInt, ceilInt } from "./ttf.ers";
@@ -1273,6 +1277,100 @@ export function flush(): void {
   wgpuFlush();
 }
 
+// --- Sprite animation ---
+// Frame-strip animation over a sprite sheet: frames are laid out row-major
+// (columns derived from the sheet width), advanced by accumulated delta
+// time, with looping or clamp-and-finish playback.
+
+export class SpriteAnimation {
+  sheet: Image;
+  frameW: int;
+  frameH: int;
+  frameCount: int;
+  columns: int;
+  frameDuration: float64;
+  loop: bool = true;
+  playing: bool = true;
+  elapsed: float64 = 0.0;
+  current: int = 0;
+  finished: bool = false;
+
+  constructor(sheet: Image, frameW: int, frameH: int, frameCount: int, frameDuration: float64) {
+    this.sheet = sheet;
+    this.frameW = frameW > 0 ? frameW : sheet.width();
+    this.frameH = frameH > 0 ? frameH : sheet.height();
+    this.frameCount = frameCount > 0 ? frameCount : 1;
+    this.frameDuration = frameDuration > 0.0 ? frameDuration : 0.1;
+    const cols = this.frameW > 0 ? sheet.width() / this.frameW : 1;
+    this.columns = cols > 0 ? cols : 1;
+  }
+
+  frameRect(index: int): Rect {
+    let i = index;
+    if (i < 0) { i = 0; }
+    if (i >= this.frameCount) { i = this.frameCount - 1; }
+    const col = i % this.columns;
+    const row = i / this.columns;
+    return new Rect(col * this.frameW, row * this.frameH, this.frameW, this.frameH);
+  }
+
+  currentFrame(): Image {
+    return this.sheet.subImage(this.frameRect(this.current));
+  }
+
+  advance(): void {
+    if (this.current + 1 >= this.frameCount) {
+      if (this.loop) {
+        this.current = 0;
+      } else {
+        this.current = this.frameCount - 1;
+        this.finished = true;
+      }
+    } else {
+      this.current += 1;
+    }
+  }
+
+  update(dt: float64): void {
+    if (!this.playing || this.finished || dt <= 0.0) { return; }
+    this.elapsed += dt;
+    while (this.elapsed >= this.frameDuration) {
+      this.elapsed -= this.frameDuration;
+      this.advance();
+      if (this.finished) {
+        this.elapsed = 0.0;
+        break;
+      }
+    }
+  }
+
+  play(): void { this.playing = true; }
+  pause(): void { this.playing = false; }
+
+  reset(): void {
+    this.current = 0;
+    this.elapsed = 0.0;
+    this.finished = false;
+  }
+
+  setFrame(index: int): void {
+    let i = index;
+    if (i < 0) { i = 0; }
+    if (i >= this.frameCount) { i = this.frameCount - 1; }
+    this.current = i;
+    this.elapsed = 0.0;
+    this.finished = false;
+  }
+
+  draw(dst: Image, opts: DrawImageOptions?): void {
+    dst.drawImage(this.currentFrame(), opts);
+  }
+}
+
+export function newSpriteAnimation(sheet: Image, frameW: int, frameH: int, frameCount: int, fps: float64): SpriteAnimation {
+  return new SpriteAnimation(sheet, frameW, frameH, frameCount, fps > 0.0 ? 1.0 / fps : 0.1);
+}
+
 // --- vector: VectorPath tessellation + SDF helpers ---
 class SubPath {
   xs: float64[] = [];
@@ -2164,6 +2262,11 @@ export class AudioPlayer {
   playing: bool = false;
   looping: bool = false;
   vol: float64 = 1.0;
+  panValue: float64 = 0.0;
+  spatial: bool = false;
+  srcX: float64 = 0.0;
+  srcY: float64 = 0.0;
+  busIndex: int = -1;
 
   constructor(pcm: float64[], sampleRate: int) {
     this.pcm = pcm;
@@ -2181,14 +2284,76 @@ export class AudioPlayer {
   isPlaying(): bool { return this.playing; }
   volume(): float64 { return this.vol; }
   setVolume(v: float64): void { this.vol = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); }
+  setPan(p: float64): void { this.panValue = p < -1.0 ? -1.0 : (p > 1.0 ? 1.0 : p); }
+  pan(): float64 { return this.panValue; }
+  setSpatialEnabled(v: bool): void { this.spatial = v; }
+  isSpatialEnabled(): bool { return this.spatial; }
+  setPosition(x: float64, y: float64): void { this.srcX = x; this.srcY = y; }
+  positionXY(): [float64, float64] { return [this.srcX, this.srcY]; }
   setLoop(v: bool): void { this.looping = v; }
   position(): int { return this.cursor; }
   length(): int { return this.pcm.length; }
 }
 
+// A named mixer channel group. Players routed through a bus get the bus
+// volume and pan applied on top of their own (gain staging:
+// player -> bus -> master).
+export class AudioBus {
+  name: string = "";
+  vol: float64 = 1.0;
+  panValue: float64 = 0.0;
+
+  constructor(name: string) {
+    this.name = name;
+  }
+
+  setVolume(v: float64): void { this.vol = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); }
+  volume(): float64 { return this.vol; }
+  setPan(p: float64): void { this.panValue = p < -1.0 ? -1.0 : (p > 1.0 ? 1.0 : p); }
+  pan(): float64 { return this.panValue; }
+}
+
+// Distance attenuation for spatial players: full gain at or inside the
+// reference distance, inverse falloff beyond it, silence past maxDistance
+// (a maxDistance of 0 disables the cutoff).
+export function spatialAttenuation(distance: float64, refDistance: float64, maxDistance: float64): float64 {
+  const ref = refDistance > 0.0 ? refDistance : 1.0;
+  if (maxDistance > 0.0 && distance > maxDistance) { return 0.0; }
+  if (distance <= ref) { return 1.0; }
+  return ref / distance;
+}
+
+// Pan offset for a source at horizontal offset dx from the listener: the
+// offset is measured against the larger of the actual distance and the
+// reference distance, so a source at the reference distance sits fully
+// left/right and a distant source keeps its true direction.
+export function spatialPanOffset(dx: float64, distance: float64, refDistance: float64): float64 {
+  const ref = refDistance > 0.0 ? refDistance : 1.0;
+  const denom = distance > ref ? distance : ref;
+  let p = dx / denom;
+  if (p < -1.0) { p = -1.0; }
+  if (p > 1.0) { p = 1.0; }
+  return p;
+}
+
+// Equal-power stereo gains for a pan position in [-1, 1].
+export function panGains(pan: float64): [float64, float64] {
+  let p = pan;
+  if (p < -1.0) { p = -1.0; }
+  if (p > 1.0) { p = 1.0; }
+  const angle = (p + 1.0) * Math.PI / 4.0;
+  return [Math.cos(angle), Math.sin(angle)];
+}
+
 export class AudioContext {
   sr: int = 44100;
   players: AudioPlayer[] = [];
+  buses: AudioBus[] = [];
+  masterVol: float64 = 1.0;
+  listenerX: float64 = 0.0;
+  listenerY: float64 = 0.0;
+  refDistance: float64 = 1.0;
+  maxDistance: float64 = 0.0;
 
   constructor(sampleRate: int) {
     this.sr = sampleRate > 0 ? sampleRate : 44100;
@@ -2200,6 +2365,61 @@ export class AudioContext {
     const p = new AudioPlayer(pcm, this.sr);
     this.players.push(p);
     return p;
+  }
+
+  newBus(name: string): AudioBus {
+    const b = new AudioBus(name);
+    this.buses.push(b);
+    return b;
+  }
+
+  newPlayerOnBus(pcm: float64[], bus: AudioBus): AudioPlayer {
+    const p = this.newPlayer(pcm);
+    for (let i = 0; i < this.buses.length; i++) {
+      if (this.buses[i] === bus) { p.busIndex = i; }
+    }
+    return p;
+  }
+
+  setMasterVolume(v: float64): void { this.masterVol = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); }
+  masterVolume(): float64 { return this.masterVol; }
+
+  setListenerPosition(x: float64, y: float64): void { this.listenerX = x; this.listenerY = y; }
+  listenerPosition(): [float64, float64] { return [this.listenerX, this.listenerY]; }
+
+  setAttenuation(refDistance: float64, maxDistance: float64): void {
+    this.refDistance = refDistance > 0.0 ? refDistance : 1.0;
+    this.maxDistance = maxDistance > 0.0 ? maxDistance : 0.0;
+  }
+
+  playerGain(p: AudioPlayer): float64 {
+    let g = p.vol * this.masterVol;
+    if (p.busIndex >= 0 && p.busIndex < this.buses.length) {
+      g = g * this.buses[p.busIndex].vol;
+    }
+    if (p.spatial) {
+      const dx = p.srcX - this.listenerX;
+      const dy = p.srcY - this.listenerY;
+      const d = Math.sqrt(dx * dx + dy * dy);
+      g = g * spatialAttenuation(d, this.refDistance, this.maxDistance);
+    }
+    return g;
+  }
+
+  playerPan(p: AudioPlayer): float64 {
+    let pan = p.panValue;
+    if (p.busIndex >= 0 && p.busIndex < this.buses.length) {
+      pan = pan + this.buses[p.busIndex].panValue;
+    }
+    if (p.spatial) {
+      const dx = p.srcX - this.listenerX;
+      const dy = p.srcY - this.listenerY;
+      const d = Math.sqrt(dx * dx + dy * dy);
+      pan = pan + spatialPanOffset(dx, d, this.refDistance);
+    }
+    if (pan < -1.0) { pan = -1.0; }
+    if (pan > 1.0) { pan = 1.0; }
+    return pan;
   }
 
   mixFrames(count: int): float64[] {
@@ -2217,12 +2437,47 @@ export class AudioContext {
             continue;
           }
         }
-        sum = sum + p.pcm[p.cursor] * p.vol;
+        sum = sum + p.pcm[p.cursor] * this.playerGain(p);
         p.cursor = p.cursor + 1;
       }
       if (sum < -1.0) { sum = -1.0; }
       if (sum > 1.0) { sum = 1.0; }
       out.push(sum);
+    }
+    return out;
+  }
+
+  // Stereo mixdown: interleaved L/R frames. Each player's sample is scaled
+  // by playerGain (volume x bus x master x spatial attenuation) and split
+  // across the channels by the equal-power pan law on playerPan.
+  mixStereoFrames(count: int): float64[] {
+    const out: float64[] = [];
+    for (let i = 0; i < count; i++) {
+      let left = 0.0;
+      let right = 0.0;
+      for (let pi = 0; pi < this.players.length; pi++) {
+        const p = this.players[pi];
+        if (!p.playing) { continue; }
+        if (p.cursor >= p.pcm.length) {
+          if (p.looping && p.pcm.length > 0) {
+            p.cursor = 0;
+          } else {
+            p.playing = false;
+            continue;
+          }
+        }
+        const s = p.pcm[p.cursor] * this.playerGain(p);
+        const [lg, rg] = panGains(this.playerPan(p));
+        left = left + s * lg;
+        right = right + s * rg;
+        p.cursor = p.cursor + 1;
+      }
+      if (left < -1.0) { left = -1.0; }
+      if (left > 1.0) { left = 1.0; }
+      if (right < -1.0) { right = -1.0; }
+      if (right > 1.0) { right = 1.0; }
+      out.push(left);
+      out.push(right);
     }
     return out;
   }
@@ -2461,4 +2716,495 @@ export function startWebGame(game: Game, title: string, width: int, height: int)
   const sh = lh > 0 ? lh : gWindowH;
   const screen = newImage(sw, sh);
   return new WebGameSession(game, screen, sw, sh, opened);
+}
+
+// --- WGSL materials (Kage-style) ---
+// A Material pairs a WGSL fragment body with vec4 uniform slots and up to
+// three extra textures. At draw time the source image binds to tex0 and
+// the material's extra images to tex1..tex3, so a fragment body reads the
+// source with textureSample(tex0, samp, uv) and uniforms with su.u[slot],
+// exactly like a raw Shader. The layer adds lifetime management, typed
+// uniform setters, a draw helper, and built-in effects.
+export class Material {
+  shader: Shader;
+  uniforms: float64[] = [];
+  images: Image[] = [];
+  disposed: bool = false;
+
+  constructor(shader: Shader) {
+    this.shader = shader;
+  }
+
+  setUniformVec4(slot: int, x: float64, y: float64, z: float64, w: float64): Material {
+    if (slot < 0 || slot >= 8) { return this; }
+    while (this.uniforms.length < 32) {
+      this.uniforms.push(0.0);
+    }
+    const base = slot * 4;
+    this.uniforms[base] = x;
+    this.uniforms[base + 1] = y;
+    this.uniforms[base + 2] = z;
+    this.uniforms[base + 3] = w;
+    return this;
+  }
+
+  setUniformColor(slot: int, c: Color): Material {
+    return this.setUniformVec4(slot, c.rf(), c.gf(), c.bf(), c.af());
+  }
+
+  setUniformFloat(slot: int, component: int, v: float64): Material {
+    if (slot < 0 || slot >= 8 || component < 0 || component > 3) { return this; }
+    while (this.uniforms.length < 32) {
+      this.uniforms.push(0.0);
+    }
+    this.uniforms[slot * 4 + component] = v;
+    return this;
+  }
+
+  dispose(): void {
+    if (this.disposed) { return; }
+    this.shader.dispose();
+    this.disposed = true;
+  }
+}
+
+export function newMaterial(wgslBody: string): Material {
+  return new Material(newShader(wgslBody));
+}
+
+export class DrawImageWithMaterialOptions {
+  geoM: GeoM = new GeoM();
+  blendMode: int = BLEND_SOURCE_OVER;
+  filter: int = FILTER_LINEAR;
+}
+
+// Draws src onto dst through the material's fragment body. The source is
+// drawn at its own size under opts.geoM, with src bound to tex0 and the
+// material's extra images bound to tex1..tex3 in order.
+export function drawImageWithMaterial(dst: Image, src: Image, mat: Material, opts: DrawImageWithMaterialOptions?): void {
+  if (dst.disposed || src.disposed || mat.disposed) { return; }
+  const o = opts !== null ? opts : new DrawImageWithMaterialOptions();
+  const ro = new DrawRectShaderOptions();
+  ro.geoM = o.geoM;
+  ro.blendMode = o.blendMode;
+  ro.filter = o.filter;
+  ro.images.push(src);
+  for (let i = 0; i < mat.images.length; i++) {
+    ro.images.push(mat.images[i]);
+  }
+  for (let i = 0; i < mat.uniforms.length; i++) {
+    ro.uniforms.push(mat.uniforms[i]);
+  }
+  dst.drawRectShader(src.w, src.h, mat.shader, ro);
+}
+
+// Built-in effect materials. Slot 0 is each effect's primary parameter
+// vec4; see the per-factory notes for the layout.
+
+// Multiplies the source by a tint color. su.u[0] = tint (default identity).
+export function materialTint(): Material {
+  const m = newMaterial("fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {\n  return textureSample(tex0, samp, uv) * su.u[0];\n}\n");
+  m.setUniformVec4(0, 1.0, 1.0, 1.0, 1.0);
+  return m;
+}
+
+// Mixes the source toward a flat color (the classic damage flash).
+// su.u[0] = (flash r, g, b, amount). Default amount 0 (no flash).
+export function materialFlash(): Material {
+  const m = newMaterial("fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {\n  let c = textureSample(tex0, samp, uv);\n  return vec4<f32>(mix(c.rgb, su.u[0].rgb, su.u[0].a), c.a);\n}\n");
+  m.setUniformVec4(0, 1.0, 1.0, 1.0, 0.0);
+  return m;
+}
+
+// Mixes the source toward its luminance. su.u[0].x = amount (default 1).
+export function materialGrayscale(): Material {
+  const m = newMaterial("fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {\n  let c = textureSample(tex0, samp, uv);\n  let lum = dot(c.rgb, vec3<f32>(0.299, 0.587, 0.114));\n  return vec4<f32>(mix(c.rgb, vec3<f32>(lum), su.u[0].x), c.a);\n}\n");
+  m.setUniformVec4(0, 1.0, 0.0, 0.0, 0.0);
+  return m;
+}
+
+// Mixes the source toward its RGB inverse. su.u[0].x = amount (default 1).
+export function materialInvert(): Material {
+  const m = newMaterial("fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {\n  let c = textureSample(tex0, samp, uv);\n  return vec4<f32>(mix(c.rgb, 1.0 - c.rgb, su.u[0].x), c.a);\n}\n");
+  m.setUniformVec4(0, 1.0, 0.0, 0.0, 0.0);
+  return m;
+}
+
+// Per-cell noise dissolve. su.u[0].x = threshold (cells whose noise is
+// below it turn fully transparent), su.u[0].yzw = edge color shown on the
+// band just above the threshold, su.u[1].xy = noise grid resolution.
+// Defaults: threshold 0 (nothing dissolved), yellow edge, 64x64 grid.
+export function materialDissolve(): Material {
+  const m = newMaterial("fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {\n  let cell = floor(uv * su.u[1].xy);\n  let n = fract(sin(dot(cell, vec2<f32>(12.9898, 78.233))) * 43758.5453);\n  let c = textureSample(tex0, samp, uv);\n  if (n < su.u[0].x) { return vec4<f32>(0.0, 0.0, 0.0, 0.0); }\n  if (n < su.u[0].x + 0.08) { return vec4<f32>(su.u[0].y, su.u[0].z, su.u[0].w, c.a); }\n  return c;\n}\n");
+  m.setUniformVec4(0, 0.0, 1.0, 1.0, 0.0);
+  m.setUniformVec4(1, 64.0, 64.0, 0.0, 0.0);
+  return m;
+// --- Tiled map support (https://www.mapeditor.org, JSON map format) ---
+// Orthogonal maps with embedded or external tilesets. Tile layers may use
+// the JSON array encoding or uncompressed base64 encoding; compressed
+// (zlib/gzip) layers and non-orthogonal orientations throw a clear error.
+// GID flip flags: horizontal and vertical flips are rendered; the diagonal
+// flag is masked off (it only appears in rotated tiles of orthogonal maps
+// in combination with H/V and is not yet supported).
+
+export const TILED_GID_FLIP_H: int = 2147483648;
+export const TILED_GID_FLIP_V: int = 1073741824;
+export const TILED_GID_FLIP_D: int = 536870912;
+export const TILED_GID_MASK: int = 536870911;
+
+class TiledTilesetJson {
+  firstgid: int = 0;
+  source: string? = null;
+  name: string? = null;
+  image: string? = null;
+  imagewidth: int? = null;
+  imageheight: int? = null;
+  tilewidth: int? = null;
+  tileheight: int? = null;
+  columns: int? = null;
+  tilecount: int? = null;
+  margin: int? = null;
+  spacing: int? = null;
+}
+
+class TiledLayerJson {
+  name: string? = null;
+  type: string? = null;
+  width: int? = null;
+  height: int? = null;
+  data: int[]? = null;
+  visible: bool? = null;
+  opacity: float64? = null;
+}
+
+class TiledLayerB64Json {
+  name: string? = null;
+  type: string? = null;
+  width: int? = null;
+  height: int? = null;
+  data: string? = null;
+  visible: bool? = null;
+  opacity: float64? = null;
+}
+
+class TiledMapJson {
+  width: int = 0;
+  height: int = 0;
+  tilewidth: int = 0;
+  tileheight: int = 0;
+  layers: TiledLayerJson[] = [];
+  tilesets: TiledTilesetJson[] = [];
+}
+
+class TiledMapB64Json {
+  width: int = 0;
+  height: int = 0;
+  tilewidth: int = 0;
+  tileheight: int = 0;
+  layers: TiledLayerB64Json[] = [];
+  tilesets: TiledTilesetJson[] = [];
+}
+
+class TiledLayerProbe {
+  encoding: string? = null;
+  compression: string? = null;
+}
+
+class TiledMapProbe {
+  orientation: string? = null;
+  infinite: bool? = null;
+  layers: TiledLayerProbe[] = [];
+}
+
+function base64Value(cp: int): int {
+  if (cp >= 65 && cp <= 90) { return cp - 65; }
+  if (cp >= 97 && cp <= 122) { return cp - 97 + 26; }
+  if (cp >= 48 && cp <= 57) { return cp - 48 + 52; }
+  if (cp === 43) { return 62; }
+  if (cp === 47) { return 63; }
+  return -1;
+}
+
+function decodeBase64Bytes(text: string): uint8[] {
+  const bytes: uint8[] = [];
+  let acc = 0;
+  let accBits = 0;
+  for (let i = 0; i < text.length; i++) {
+    const cp = text.codePointAt(i) ?? 0;
+    if (cp === 61) { break; }
+    const v = base64Value(cp);
+    if (v < 0) { continue; }
+    acc = (acc << 6) | v;
+    accBits += 6;
+    if (accBits >= 8) {
+      accBits -= 8;
+      bytes.push(toU8((acc >> accBits) & 255));
+    }
+  }
+  return bytes;
+}
+
+function gidsFromBase64(text: string): int[] {
+  const bytes = decodeBase64Bytes(text);
+  const gids: int[] = [];
+  for (let i = 0; i + 3 < bytes.length; i += 4) {
+    const b0 = bytes[i] + 0;
+    const b1 = bytes[i + 1] + 0;
+    const b2 = bytes[i + 2] + 0;
+    const b3 = bytes[i + 3] + 0;
+    gids.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+  }
+  return gids;
+}
+
+export class TiledTileset {
+  firstgid: int = 0;
+  source: string = "";
+  name: string = "";
+  image: string = "";
+  imageWidth: int = 0;
+  imageHeight: int = 0;
+  tileWidth: int = 0;
+  tileHeight: int = 0;
+  columns: int = 0;
+  tileCount: int = 0;
+  margin: int = 0;
+  spacing: int = 0;
+
+  isExternal(): bool {
+    return this.source.length > 0;
+  }
+
+  effectiveColumns(): int {
+    if (this.columns > 0) { return this.columns; }
+    if (this.tileWidth > 0 && this.imageWidth > 0) {
+      const step = this.tileWidth + this.spacing;
+      return step > 0 ? (this.imageWidth - this.margin + this.spacing) / step : 0;
+    }
+    return 0;
+  }
+
+  tileRect(localId: int): Rect {
+    const cols = this.effectiveColumns();
+    if (cols <= 0 || localId < 0) { return new Rect(0, 0, this.tileWidth, this.tileHeight); }
+    const col = localId % cols;
+    const row = localId / cols;
+    const x = this.margin + col * (this.tileWidth + this.spacing);
+    const y = this.margin + row * (this.tileHeight + this.spacing);
+    return new Rect(x, y, this.tileWidth, this.tileHeight);
+  }
+}
+
+export class TiledLayer {
+  name: string = "";
+  layerType: string = "";
+  width: int = 0;
+  height: int = 0;
+  gids: int[] = [];
+  visible: bool = true;
+  opacity: float64 = 1.0;
+
+  isTileLayer(): bool {
+    return this.layerType === "tilelayer";
+  }
+
+  gidAt(x: int, y: int): int {
+    if (x < 0 || y < 0 || x >= this.width || y >= this.height) { return 0; }
+    const idx = y * this.width + x;
+    if (idx < 0 || idx >= this.gids.length) { return 0; }
+    return this.gids[idx];
+  }
+
+  tileIdAt(x: int, y: int): int {
+    return this.gidAt(x, y) & TILED_GID_MASK;
+  }
+
+  isEmptyAt(x: int, y: int): bool {
+    return this.tileIdAt(x, y) === 0;
+  }
+
+  flipHAt(x: int, y: int): bool {
+    return (this.gidAt(x, y) & TILED_GID_FLIP_H) !== 0;
+  }
+
+  flipVAt(x: int, y: int): bool {
+    return (this.gidAt(x, y) & TILED_GID_FLIP_V) !== 0;
+  }
+}
+
+export class TiledMap {
+  width: int = 0;
+  height: int = 0;
+  tileWidth: int = 0;
+  tileHeight: int = 0;
+  layers: TiledLayer[] = [];
+  tilesets: TiledTileset[] = [];
+
+  pixelWidth(): int { return this.width * this.tileWidth; }
+  pixelHeight(): int { return this.height * this.tileHeight; }
+
+  layer(name: string): TiledLayer? {
+    for (let i = 0; i < this.layers.length; i++) {
+      if (this.layers[i].name === name) { return this.layers[i]; }
+    }
+    return null;
+  }
+
+  tilesetIndexFor(gid: int): int {
+    const id = gid & TILED_GID_MASK;
+    let best = -1;
+    for (let i = 0; i < this.tilesets.length; i++) {
+      if (this.tilesets[i].firstgid <= id) {
+        if (best < 0 || this.tilesets[i].firstgid > this.tilesets[best].firstgid) {
+          best = i;
+        }
+      }
+    }
+    return best;
+  }
+
+  tilesetFor(gid: int): TiledTileset? {
+    const idx = this.tilesetIndexFor(gid);
+    return idx >= 0 ? this.tilesets[idx] : null;
+  }
+
+  // Draws one tile layer. tilesetImages[i] is the loaded image for
+  // tilesets[i]; layers whose tileset image is missing are skipped per tile.
+  drawLayer(dst: Image, layer: TiledLayer, tilesetImages: Image[]): void {
+    if (!layer.isTileLayer()) { return; }
+    for (let ty = 0; ty < layer.height; ty++) {
+      for (let tx = 0; tx < layer.width; tx++) {
+        const raw = layer.gidAt(tx, ty);
+        const gid = raw & TILED_GID_MASK;
+        if (gid === 0) { continue; }
+        const tsIdx = this.tilesetIndexFor(gid);
+        if (tsIdx < 0 || tsIdx >= tilesetImages.length) { continue; }
+        const ts = this.tilesets[tsIdx];
+        const img = tilesetImages[tsIdx];
+        const local = gid - ts.firstgid;
+        if (local < 0) { continue; }
+        const srcRect = ts.tileRect(local);
+        if (srcRect.w <= 0 || srcRect.h <= 0) { continue; }
+        const sub = img.subImage(srcRect);
+        const dx = tx * this.tileWidth;
+        const dy = ty * this.tileHeight;
+        const geo = new GeoM();
+        const flipH = (raw & TILED_GID_FLIP_H) !== 0;
+        const flipV = (raw & TILED_GID_FLIP_V) !== 0;
+        if (flipH) {
+          geo.m00 = -1.0;
+          geo.m02 = (dx + srcRect.w) * 1.0;
+        } else {
+          geo.m02 = dx * 1.0;
+        }
+        if (flipV) {
+          geo.m11 = -1.0;
+          geo.m12 = (dy + srcRect.h) * 1.0;
+        } else {
+          geo.m12 = dy * 1.0;
+        }
+        const opts = new DrawImageOptions();
+        opts.geoM = geo;
+        opts.filter = FILTER_NEAREST;
+        if (layer.opacity < 1.0) {
+          opts.colorScale = new ColorScale().scaleAlpha(layer.opacity);
+        }
+        dst.drawImage(sub, opts);
+      }
+    }
+  }
+
+  // Draws all visible tile layers in map order.
+  draw(dst: Image, tilesetImages: Image[]): void {
+    for (let i = 0; i < this.layers.length; i++) {
+      const l = this.layers[i];
+      if (l.visible && l.isTileLayer()) {
+        this.drawLayer(dst, l, tilesetImages);
+      }
+    }
+  }
+}
+
+function tiledTilesetFromJson(j: TiledTilesetJson): TiledTileset {
+  const ts = new TiledTileset();
+  ts.firstgid = j.firstgid;
+  ts.source = j.source ?? "";
+  ts.name = j.name ?? "";
+  ts.image = j.image ?? "";
+  ts.imageWidth = j.imagewidth ?? 0;
+  ts.imageHeight = j.imageheight ?? 0;
+  ts.tileWidth = j.tilewidth ?? 0;
+  ts.tileHeight = j.tileheight ?? 0;
+  ts.columns = j.columns ?? 0;
+  ts.tileCount = j.tilecount ?? 0;
+  ts.margin = j.margin ?? 0;
+  ts.spacing = j.spacing ?? 0;
+  return ts;
+}
+
+export function loadTiledMap(jsonText: string): TiledMap {
+  const probe = parse<TiledMapProbe>(jsonText);
+  const orientation = probe.orientation ?? "orthogonal";
+  if (orientation !== "orthogonal") {
+    throw new Error(`loadTiledMap: unsupported orientation '${orientation}' (only orthogonal)`);
+  }
+  if (probe.infinite === true) {
+    throw new Error("loadTiledMap: infinite maps are not supported");
+  }
+  let useBase64 = false;
+  for (let i = 0; i < probe.layers.length; i++) {
+    const comp = probe.layers[i].compression;
+    if (comp !== null && comp.length > 0) {
+      throw new Error(`loadTiledMap: compressed tile layers ('${comp}') are not supported`);
+    }
+    if (probe.layers[i].encoding === "base64") { useBase64 = true; }
+  }
+
+  const map = new TiledMap();
+  if (useBase64) {
+    const mj = parse<TiledMapB64Json>(jsonText);
+    map.width = mj.width;
+    map.height = mj.height;
+    map.tileWidth = mj.tilewidth;
+    map.tileHeight = mj.tileheight;
+    for (let i = 0; i < mj.tilesets.length; i++) {
+      map.tilesets.push(tiledTilesetFromJson(mj.tilesets[i]));
+    }
+    for (let i = 0; i < mj.layers.length; i++) {
+      const lj = mj.layers[i];
+      const l = new TiledLayer();
+      l.name = lj.name ?? "";
+      l.layerType = lj.type ?? "";
+      l.width = lj.width ?? map.width;
+      l.height = lj.height ?? map.height;
+      l.visible = lj.visible ?? true;
+      l.opacity = lj.opacity ?? 1.0;
+      const dataText = lj.data;
+      l.gids = dataText !== null ? gidsFromBase64(dataText) : [];
+      map.layers.push(l);
+    }
+  } else {
+    const mj = parse<TiledMapJson>(jsonText);
+    map.width = mj.width;
+    map.height = mj.height;
+    map.tileWidth = mj.tilewidth;
+    map.tileHeight = mj.tileheight;
+    for (let i = 0; i < mj.tilesets.length; i++) {
+      map.tilesets.push(tiledTilesetFromJson(mj.tilesets[i]));
+    }
+    for (let i = 0; i < mj.layers.length; i++) {
+      const lj = mj.layers[i];
+      const l = new TiledLayer();
+      l.name = lj.name ?? "";
+      l.layerType = lj.type ?? "";
+      l.width = lj.width ?? map.width;
+      l.height = lj.height ?? map.height;
+      l.visible = lj.visible ?? true;
+      l.opacity = lj.opacity ?? 1.0;
+      const data = lj.data;
+      l.gids = data !== null ? data : [];
+      map.layers.push(l);
+    }
+  }
+  return map;
 }
