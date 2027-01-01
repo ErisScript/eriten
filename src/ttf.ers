@@ -69,8 +69,15 @@ function tagMatches(d: uint8[], off: int, a: int, b: int, c: int, e: int): bool 
 // name table carries Japanese language records (Windows lang 0x0411, Mac lang 11),
 // otherwise fall back to the first face.
 function pickTtcFace(d: uint8[], numFonts: int): int {
+  // Clamp the header's face count to what the offset table can actually
+  // hold (4 bytes per face starting at byte 12): a corrupt 'ttcf' header
+  // could otherwise claim a huge numFonts and keep this loop scanning
+  // out-of-range offsets (which read as 0) for a very long time.
+  let count = numFonts;
+  const maxFaces = (d.length - 12) / 4;
+  if (count > maxFaces) { count = maxFaces; }
   const first = u32(d, 12);
-  for (let f = 0; f < numFonts; f++) {
+  for (let f = 0; f < count; f++) {
     const faceOff = u32(d, 12 + f * 4);
     if (faceOff + 12 > d.length) { continue; }
     const numTables = u16(d, faceOff + 4);

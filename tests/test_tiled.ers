@@ -1,0 +1,172 @@
+// Eriten Tiled map loader tests — JSON (array + base64 encodings) parsing,
+// tileset math, GID flip flags, error cases, and GPU tile rendering with
+// pixel readback. Fixtures are inline Tiled JSON documents.
+
+import { toU8 } from "std:bytes";
+import {
+  newImage, newImageFromRGBA,
+  loadTiledMap,
+  initGraphics, shutdownGraphics,
+} from "../src/lib.ers";
+
+let passed: int = 0;
+
+function assertTrue(cond: bool, msg: string): void {
+  if (!cond) { throw new Error(`ASSERT FAIL: ${msg}`); }
+  passed = passed + 1;
+}
+
+function assertEqInt(actual: int, expected: int, msg: string): void {
+  if (actual !== expected) {
+    throw new Error(`ASSERT FAIL: ${msg} (got ${actual}, expected ${expected})`);
+  }
+  passed = passed + 1;
+}
+
+function assertEqStr(actual: string, expected: string, msg: string): void {
+  if (actual !== expected) {
+    throw new Error(`ASSERT FAIL: ${msg} (got '${actual}', expected '${expected}')`);
+  }
+  passed = passed + 1;
+}
+
+// ---------- Fixture A: array encoding, one embedded tileset ----------
+// 4x3 map of 16px tiles. Tileset image 64x16: tile0 red, tile1 left white /
+// right black, tile2 green, tile3 blue (local ids 0..3, gids 1..4).
+const fixtureA = `{
+  "width": 4, "height": 3, "tilewidth": 16, "tileheight": 16,
+  "orientation": "orthogonal", "infinite": false, "version": "1.10",
+  "layers": [
+    { "id": 1, "name": "ground", "type": "tilelayer", "width": 4, "height": 3,
+      "data": [1, 2147483650, 0, 3,
+               4, 2, 1, 0,
+               0, 0, 0, 0] }
+  ],
+  "tilesets": [
+    { "firstgid": 1, "name": "base", "image": "tiles.png",
+      "imagewidth": 64, "imageheight": 16, "tilewidth": 16, "tileheight": 16,
+      "columns": 4, "tilecount": 4, "margin": 0, "spacing": 0 }
+  ]
+}`;
+
+const mapA = loadTiledMap(fixtureA);
+assertEqInt(mapA.width, 4, "A: map width");
+assertEqInt(mapA.height, 3, "A: map height");
+assertEqInt(mapA.tileWidth, 16, "A: tile width");
+assertEqInt(mapA.pixelWidth(), 64, "A: pixel width");
+assertEqInt(mapA.pixelHeight(), 48, "A: pixel height");
+assertEqInt(mapA.tilesets.length, 1, "A: one tileset");
+assertEqInt(mapA.layers.length, 1, "A: one layer");
+
+const tsA = mapA.tilesets[0];
+assertEqStr(tsA.name, "base", "A: tileset name");
+assertEqStr(tsA.image, "tiles.png", "A: tileset image");
+assertEqInt(tsA.firstgid, 1, "A: tileset firstgid");
+assertTrue(!tsA.isExternal(), "A: tileset is embedded");
+const rect2 = tsA.tileRect(2);
+assertEqInt(rect2.x, 32, "A: tileRect(2).x");
+assertEqInt(rect2.y, 0, "A: tileRect(2).y");
+assertEqInt(rect2.w, 16, "A: tileRect(2).w");
+
+const ground = mapA.layer("ground");
+assertTrue(ground !== null, "A: layer lookup by name");
+assertTrue(mapA.layer("missing") === null, "A: missing layer is null");
+if (ground !== null) {
+  assertTrue(ground.isTileLayer(), "A: layer is a tile layer");
+  assertTrue(ground.visible, "A: layer visible defaults true");
+  assertEqInt(ground.gidAt(0, 0), 1, "A: gidAt(0,0)");
+  assertEqInt(ground.tileIdAt(1, 0), 2, "A: tileIdAt masks flip flags");
+  assertTrue(ground.flipHAt(1, 0), "A: flipH detected");
+  assertTrue(!ground.flipHAt(0, 0), "A: no flip on plain gid");
+  assertTrue(ground.isEmptyAt(2, 0), "A: gid 0 is empty");
+  assertEqInt(ground.gidAt(9, 9), 0, "A: out-of-bounds gid is 0");
+}
+const tsFor3 = mapA.tilesetFor(3);
+assertTrue(tsFor3 !== null && tsFor3.firstgid === 1, "A: tilesetFor(3)");
+assertTrue(mapA.tilesetFor(0) === null, "A: tilesetFor(0) is null");
+
+// ---------- Fixture B: base64 encoding (uncompressed) ----------
+// 2x2 map, gids [1,2,3,4] as little-endian uint32 base64.
+const fixtureB = `{
+  "width": 2, "height": 2, "tilewidth": 16, "tileheight": 16,
+  "orientation": "orthogonal",
+  "layers": [
+    { "id": 1, "name": "b64", "type": "tilelayer", "width": 2, "height": 2,
+      "encoding": "base64", "data": "AQAAAAIAAAADAAAABAAAAA==" }
+  ],
+  "tilesets": [
+    { "firstgid": 1, "source": "external.tsx" }
+  ]
+}`;
+const mapB = loadTiledMap(fixtureB);
+const layerB = mapB.layer("b64");
+assertTrue(layerB !== null, "B: layer parsed");
+if (layerB !== null) {
+  assertEqInt(layerB.gids.length, 4, "B: decoded gid count");
+  assertEqInt(layerB.gidAt(0, 0), 1, "B: gid (0,0)");
+  assertEqInt(layerB.gidAt(1, 0), 2, "B: gid (1,0)");
+  assertEqInt(layerB.gidAt(0, 1), 3, "B: gid (0,1)");
+  assertEqInt(layerB.gidAt(1, 1), 4, "B: gid (1,1)");
+}
+assertTrue(mapB.tilesets[0].isExternal(), "B: external tileset detected");
+assertEqStr(mapB.tilesets[0].source, "external.tsx", "B: external source kept");
+
+// ---------- Error cases ----------
+let threw = false;
+try {
+  loadTiledMap(`{ "width": 1, "height": 1, "tilewidth": 8, "tileheight": 8, "orientation": "isometric", "layers": [], "tilesets": [] }`);
+} catch (e) {
+  threw = true;
+}
+assertTrue(threw, "E: isometric orientation throws");
+
+threw = false;
+try {
+  loadTiledMap(`{ "width": 1, "height": 1, "tilewidth": 8, "tileheight": 8, "orientation": "orthogonal", "layers": [ { "name": "x", "type": "tilelayer", "width": 1, "height": 1, "encoding": "base64", "compression": "zlib", "data": "AAAA" } ], "tilesets": [] }`);
+} catch (e) {
+  threw = true;
+}
+assertTrue(threw, "E: compressed layer throws");
+
+// ---------- GPU rendering with pixel readback ----------
+initGraphics();
+
+// Tileset image: 64x16 RGBA. tile0 red, tile1 left white/right black,
+// tile2 green, tile3 blue.
+const px: uint8[] = [];
+for (let y = 0; y < 16; y++) {
+  for (let x = 0; x < 64; x++) {
+    let r = 0; let g = 0; let b = 0;
+    if (x < 16) { r = 255; }
+    else if (x < 32) { if (x < 24) { r = 255; g = 255; b = 255; } }
+    else if (x < 48) { g = 255; }
+    else { b = 255; }
+    px.push(toU8(r)); px.push(toU8(g)); px.push(toU8(b)); px.push(toU8(255));
+  }
+}
+const tilesetImg = newImageFromRGBA(64, 16, px);
+const screen = newImage(64, 48);
+mapA.draw(screen, [tilesetImg]);
+
+const c00 = screen.at(8, 8);
+assertTrue(c00.r === 255 && c00.g === 0 && c00.b === 0 && c00.a === 255, "R: cell (0,0) is red tile");
+const cFlippedLeft = screen.at(18, 8);
+const cFlippedRight = screen.at(29, 8);
+assertTrue(cFlippedLeft.r === 0 && cFlippedLeft.g === 0 && cFlippedLeft.b === 0, "R: H-flipped tile shows black on the left");
+assertTrue(cFlippedRight.r === 255 && cFlippedRight.g === 255 && cFlippedRight.b === 255, "R: H-flipped tile shows white on the right");
+const cEmpty = screen.at(40, 8);
+assertEqInt(cEmpty.a, 0, "R: empty cell stays transparent");
+const cGreen = screen.at(56, 8);
+assertTrue(cGreen.g === 255 && cGreen.r === 0 && cGreen.b === 0, "R: cell (3,0) is green tile");
+const cBlue = screen.at(8, 24);
+assertTrue(cBlue.b === 255 && cBlue.r === 0 && cBlue.g === 0, "R: cell (0,1) is blue tile");
+const cPlainLeft = screen.at(18, 24);
+assertTrue(cPlainLeft.r === 255 && cPlainLeft.g === 255 && cPlainLeft.b === 255, "R: unflipped tile keeps white on the left");
+const cPlainRight = screen.at(29, 24);
+assertTrue(cPlainRight.r === 0 && cPlainRight.g === 0 && cPlainRight.b === 0, "R: unflipped tile keeps black on the right");
+
+screen.dispose();
+tilesetImg.dispose();
+shutdownGraphics();
+
+console.log(`ALL OK (${passed} assertions)`);
