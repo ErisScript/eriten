@@ -1,0 +1,103 @@
+// Eriten SpriteAnimation tests — frame math, time accumulation, looping,
+// non-looping finish, pause/reset, and GPU draw of the current frame.
+
+import { toU8 } from "std:bytes";
+import {
+  newImage, newImageFromRGBA,
+  SpriteAnimation, newSpriteAnimation,
+  initGraphics, shutdownGraphics,
+} from "../src/lib.ers";
+
+let passed: int = 0;
+
+function assertTrue(cond: bool, msg: string): void {
+  if (!cond) { throw new Error(`ASSERT FAIL: ${msg}`); }
+  passed = passed + 1;
+}
+
+function assertEqInt(actual: int, expected: int, msg: string): void {
+  if (actual !== expected) {
+    throw new Error(`ASSERT FAIL: ${msg} (got ${actual}, expected ${expected})`);
+  }
+  passed = passed + 1;
+}
+
+initGraphics();
+
+// Sheet: 64x16, four 16px frames: red, green, blue, white.
+const px: uint8[] = [];
+for (let y = 0; y < 16; y++) {
+  for (let x = 0; x < 64; x++) {
+    let r = 0; let g = 0; let b = 0;
+    if (x < 16) { r = 255; }
+    else if (x < 32) { g = 255; }
+    else if (x < 48) { b = 255; }
+    else { r = 255; g = 255; b = 255; }
+    px.push(toU8(r)); px.push(toU8(g)); px.push(toU8(b)); px.push(toU8(255));
+  }
+}
+const sheet = newImageFromRGBA(64, 16, px);
+
+const anim = new SpriteAnimation(sheet, 16, 16, 4, 0.125);
+assertEqInt(anim.columns, 4, "columns derived from sheet width");
+assertEqInt(anim.current, 0, "starts at frame 0");
+const r2 = anim.frameRect(2);
+assertEqInt(r2.x, 32, "frameRect(2).x");
+assertEqInt(r2.y, 0, "frameRect(2).y");
+assertEqInt(anim.frameRect(99).x, 48, "frameRect clamps to last frame");
+
+const f0 = anim.currentFrame();
+const f0c = f0.at(8, 8);
+assertTrue(f0c.r === 255 && f0c.g === 0 && f0c.b === 0, "frame 0 is red");
+
+anim.update(0.1);
+assertEqInt(anim.current, 0, "0.1s < frame duration: still frame 0");
+anim.update(0.05);
+assertEqInt(anim.current, 1, "accumulated 0.15s: frame 1");
+const f1c = anim.currentFrame().at(8, 8);
+assertTrue(f1c.g === 255 && f1c.r === 0, "frame 1 is green");
+
+anim.update(0.375);
+assertEqInt(anim.current, 0, "three more frames wrap around (loop)");
+
+anim.pause();
+anim.update(1.0);
+assertEqInt(anim.current, 0, "paused: no advance");
+anim.play();
+anim.update(0.125);
+assertEqInt(anim.current, 1, "resumed: advances again");
+
+const once = newSpriteAnimation(sheet, 16, 16, 4, 8.0);
+once.loop = false;
+once.setFrame(3);
+assertEqInt(once.current, 3, "setFrame(3)");
+once.update(0.5);
+assertTrue(once.finished, "non-looping animation finishes on last frame");
+assertEqInt(once.current, 3, "non-looping stays on last frame");
+once.update(0.5);
+assertEqInt(once.current, 3, "finished: update is a no-op");
+once.reset();
+assertEqInt(once.current, 0, "reset returns to frame 0");
+assertTrue(!once.finished, "reset clears finished");
+
+// Grid layout: 32x32 sheet, 16px frames -> 2 columns.
+const gridBuf: uint8[] = [];
+for (let i = 0; i < 32 * 32 * 4; i++) { gridBuf.push(toU8(255)); }
+const gridAnim = new SpriteAnimation(newImageFromRGBA(32, 32, gridBuf), 16, 16, 4, 0.1);
+assertEqInt(gridAnim.columns, 2, "grid sheet has 2 columns");
+const r3 = gridAnim.frameRect(3);
+assertEqInt(r3.x, 16, "grid frameRect(3).x");
+assertEqInt(r3.y, 16, "grid frameRect(3).y");
+
+// Draw current frame to a screen and read the pixel back.
+const screen = newImage(16, 16);
+anim.setFrame(2);
+anim.draw(screen, null);
+const drawn = screen.at(8, 8);
+assertTrue(drawn.b === 255 && drawn.r === 0 && drawn.g === 0, "drawn frame 2 is blue");
+
+screen.dispose();
+sheet.dispose();
+shutdownGraphics();
+
+console.log(`ALL OK (${passed} assertions)`);
