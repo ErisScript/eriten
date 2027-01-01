@@ -2767,6 +2767,8 @@ export function materialDissolve(): Material {
   m.setUniformVec4(0, 0.0, 1.0, 1.0, 0.0);
   m.setUniformVec4(1, 64.0, 64.0, 0.0, 0.0);
   return m;
+}
+
 // --- Tiled map support (https://www.mapeditor.org, JSON map format) ---
 // Orthogonal maps with embedded or external tilesets. Tile layers may use
 // the JSON array encoding or uncompressed base64 encoding; compressed
