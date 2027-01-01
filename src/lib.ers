@@ -8,6 +8,7 @@
 //   - text/v2: Pure ErisScript TrueType (.ttf) GoTextFaceSource / GoTextFace with GPU AA glyph atlas
 //   - vector: VectorPath (moveTo, lineTo, quadTo, cubicTo, arc, close), fillPath, strokePath, SDF helpers
 //   - input / inpututil: Keyboard, Mouse, Wheel, Touch, Gamepad with edge/duration tracking
+//   - gamepad vibration: timed strong/weak actuator state, host-polled
 //   - audio / audio/wav: AudioContext, AudioPlayer, 16-bit WAV encode/decode, procedural SFX
 //   - audio mixer: stereo mixdown, per-player pan, buses, master volume, spatial attenuation
 //   - ebitenutil: debugPrint, debugPrintAt, debugPrintAtColor, saveImageAsPNG
@@ -250,6 +251,9 @@ let gPadConnected: bool[] = [];
 let gPadAxes: float64[] = [];
 let gPadBtnDown: bool[] = [];
 let gPadBtnPrev: bool[] = [];
+let gPadVibRemainMs: float64[] = [];
+let gPadVibStrong: float64[] = [];
+let gPadVibWeak: float64[] = [];
 
 function ensureInputInit(): void {
   if (gKeyDown.length < MAX_KEYS) {
@@ -280,6 +284,13 @@ function ensureInputInit(): void {
     for (let i = gPadBtnDown.length; i < MAX_GAMEPADS * MAX_GAMEPAD_BUTTONS; i++) {
       gPadBtnDown.push(false);
       gPadBtnPrev.push(false);
+    }
+  }
+  if (gPadVibRemainMs.length < MAX_GAMEPADS) {
+    for (let i = gPadVibRemainMs.length; i < MAX_GAMEPADS; i++) {
+      gPadVibRemainMs.push(0.0);
+      gPadVibStrong.push(0.0);
+      gPadVibWeak.push(0.0);
     }
   }
 }
@@ -2101,7 +2112,14 @@ export function touchDuration(id: int): int {
 // Gamepad
 export function setGamepadConnected(id: int, connected: bool): void {
   ensureInputInit();
-  if (id >= 0 && id < MAX_GAMEPADS) { gPadConnected[id] = connected; }
+  if (id >= 0 && id < MAX_GAMEPADS) {
+    gPadConnected[id] = connected;
+    if (!connected) {
+      gPadVibRemainMs[id] = 0.0;
+      gPadVibStrong[id] = 0.0;
+      gPadVibWeak[id] = 0.0;
+    }
+  }
 }
 
 export function appendGamepadIDs(out: int[]): int[] {
@@ -2158,6 +2176,49 @@ export function isGamepadButtonJustPressed(id: int, button: int): bool {
   return false;
 }
 
+// Gamepad vibration (output). eris-wgpu exposes no actuator binding, so
+// eriten owns the vibration state and its timing: vibrateGamepad starts a
+// timed effect, advanceInputFrame counts it down at the target TPS, and
+// the host polls gamepadVibration(id) each frame and drives the physical
+// actuator (Web Gamepad API / native backend) — the mirror image of the
+// host-fed input setters above.
+export function vibrateGamepad(id: int, durationMs: float64, strongMagnitude: float64, weakMagnitude: float64): void {
+  ensureInputInit();
+  if (id < 0 || id >= MAX_GAMEPADS) { return; }
+  const s = strongMagnitude < 0.0 ? 0.0 : (strongMagnitude > 1.0 ? 1.0 : strongMagnitude);
+  const w = weakMagnitude < 0.0 ? 0.0 : (weakMagnitude > 1.0 ? 1.0 : weakMagnitude);
+  if (durationMs <= 0.0 || (s === 0.0 && w === 0.0)) {
+    gPadVibRemainMs[id] = 0.0;
+    gPadVibStrong[id] = 0.0;
+    gPadVibWeak[id] = 0.0;
+    return;
+  }
+  gPadVibRemainMs[id] = durationMs;
+  gPadVibStrong[id] = s;
+  gPadVibWeak[id] = w;
+}
+
+export function stopGamepadVibration(id: int): void {
+  ensureInputInit();
+  if (id < 0 || id >= MAX_GAMEPADS) { return; }
+  gPadVibRemainMs[id] = 0.0;
+  gPadVibStrong[id] = 0.0;
+  gPadVibWeak[id] = 0.0;
+}
+
+export function gamepadVibration(id: int): [float64, float64] {
+  ensureInputInit();
+  if (id < 0 || id >= MAX_GAMEPADS) { return [0.0, 0.0]; }
+  if (gPadVibRemainMs[id] <= 0.0) { return [0.0, 0.0]; }
+  return [gPadVibStrong[id], gPadVibWeak[id]];
+}
+
+export function isGamepadVibrating(id: int): bool {
+  ensureInputInit();
+  if (id < 0 || id >= MAX_GAMEPADS) { return false; }
+  return gPadVibRemainMs[id] > 0.0 && (gPadVibStrong[id] > 0.0 || gPadVibWeak[id] > 0.0);
+}
+
 export function advanceInputFrame(): void {
   ensureInputInit();
   for (let i = 0; i < MAX_KEYS; i++) {
@@ -2170,6 +2231,17 @@ export function advanceInputFrame(): void {
   }
   for (let i = 0; i < gPadBtnDown.length; i++) {
     gPadBtnPrev[i] = gPadBtnDown[i];
+  }
+  const vibStepMs = gTargetTPS > 0 ? (1000.0 / (gTargetTPS * 1.0)) : (1000.0 / 60.0);
+  for (let i = 0; i < MAX_GAMEPADS; i++) {
+    if (gPadVibRemainMs[i] > 0.0) {
+      gPadVibRemainMs[i] = gPadVibRemainMs[i] - vibStepMs;
+      if (gPadVibRemainMs[i] <= 0.0) {
+        gPadVibRemainMs[i] = 0.0;
+        gPadVibStrong[i] = 0.0;
+        gPadVibWeak[i] = 0.0;
+      }
+    }
   }
   const prevT: int[] = [];
   for (let i = 0; i < gTouchIds.length; i++) {
