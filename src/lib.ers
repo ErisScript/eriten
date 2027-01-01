@@ -11,6 +11,7 @@
 //   - audio / audio/wav: AudioContext, AudioPlayer, 16-bit WAV encode/decode, procedural SFX
 //   - audio mixer: stereo mixdown, per-player pan, buses, master volume, spatial attenuation
 //   - ebitenutil: debugPrint, debugPrintAt, debugPrintAtColor, saveImageAsPNG
+//   - materials: Kage-style WGSL Material (uniform slots, built-in effects)
 //   - tiled: Tiled JSON map loader (orthogonal, array/base64 layer encodings)
 
 import { existsSync, readFileBytes } from "std:fs";
@@ -2645,6 +2646,127 @@ export function startWebGame(game: Game, title: string, width: int, height: int)
   return new WebGameSession(game, screen, sw, sh, opened);
 }
 
+// --- WGSL materials (Kage-style) ---
+// A Material pairs a WGSL fragment body with vec4 uniform slots and up to
+// three extra textures. At draw time the source image binds to tex0 and
+// the material's extra images to tex1..tex3, so a fragment body reads the
+// source with textureSample(tex0, samp, uv) and uniforms with su.u[slot],
+// exactly like a raw Shader. The layer adds lifetime management, typed
+// uniform setters, a draw helper, and built-in effects.
+export class Material {
+  shader: Shader;
+  uniforms: float64[] = [];
+  images: Image[] = [];
+  disposed: bool = false;
+
+  constructor(shader: Shader) {
+    this.shader = shader;
+  }
+
+  setUniformVec4(slot: int, x: float64, y: float64, z: float64, w: float64): Material {
+    if (slot < 0 || slot >= 8) { return this; }
+    while (this.uniforms.length < 32) {
+      this.uniforms.push(0.0);
+    }
+    const base = slot * 4;
+    this.uniforms[base] = x;
+    this.uniforms[base + 1] = y;
+    this.uniforms[base + 2] = z;
+    this.uniforms[base + 3] = w;
+    return this;
+  }
+
+  setUniformColor(slot: int, c: Color): Material {
+    return this.setUniformVec4(slot, c.rf(), c.gf(), c.bf(), c.af());
+  }
+
+  setUniformFloat(slot: int, component: int, v: float64): Material {
+    if (slot < 0 || slot >= 8 || component < 0 || component > 3) { return this; }
+    while (this.uniforms.length < 32) {
+      this.uniforms.push(0.0);
+    }
+    this.uniforms[slot * 4 + component] = v;
+    return this;
+  }
+
+  dispose(): void {
+    if (this.disposed) { return; }
+    this.shader.dispose();
+    this.disposed = true;
+  }
+}
+
+export function newMaterial(wgslBody: string): Material {
+  return new Material(newShader(wgslBody));
+}
+
+export class DrawImageWithMaterialOptions {
+  geoM: GeoM = new GeoM();
+  blendMode: int = BLEND_SOURCE_OVER;
+  filter: int = FILTER_LINEAR;
+}
+
+// Draws src onto dst through the material's fragment body. The source is
+// drawn at its own size under opts.geoM, with src bound to tex0 and the
+// material's extra images bound to tex1..tex3 in order.
+export function drawImageWithMaterial(dst: Image, src: Image, mat: Material, opts: DrawImageWithMaterialOptions?): void {
+  if (dst.disposed || src.disposed || mat.disposed) { return; }
+  const o = opts !== null ? opts : new DrawImageWithMaterialOptions();
+  const ro = new DrawRectShaderOptions();
+  ro.geoM = o.geoM;
+  ro.blendMode = o.blendMode;
+  ro.filter = o.filter;
+  ro.images.push(src);
+  for (let i = 0; i < mat.images.length; i++) {
+    ro.images.push(mat.images[i]);
+  }
+  for (let i = 0; i < mat.uniforms.length; i++) {
+    ro.uniforms.push(mat.uniforms[i]);
+  }
+  dst.drawRectShader(src.w, src.h, mat.shader, ro);
+}
+
+// Built-in effect materials. Slot 0 is each effect's primary parameter
+// vec4; see the per-factory notes for the layout.
+
+// Multiplies the source by a tint color. su.u[0] = tint (default identity).
+export function materialTint(): Material {
+  const m = newMaterial("fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {\n  return textureSample(tex0, samp, uv) * su.u[0];\n}\n");
+  m.setUniformVec4(0, 1.0, 1.0, 1.0, 1.0);
+  return m;
+}
+
+// Mixes the source toward a flat color (the classic damage flash).
+// su.u[0] = (flash r, g, b, amount). Default amount 0 (no flash).
+export function materialFlash(): Material {
+  const m = newMaterial("fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {\n  let c = textureSample(tex0, samp, uv);\n  return vec4<f32>(mix(c.rgb, su.u[0].rgb, su.u[0].a), c.a);\n}\n");
+  m.setUniformVec4(0, 1.0, 1.0, 1.0, 0.0);
+  return m;
+}
+
+// Mixes the source toward its luminance. su.u[0].x = amount (default 1).
+export function materialGrayscale(): Material {
+  const m = newMaterial("fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {\n  let c = textureSample(tex0, samp, uv);\n  let lum = dot(c.rgb, vec3<f32>(0.299, 0.587, 0.114));\n  return vec4<f32>(mix(c.rgb, vec3<f32>(lum), su.u[0].x), c.a);\n}\n");
+  m.setUniformVec4(0, 1.0, 0.0, 0.0, 0.0);
+  return m;
+}
+
+// Mixes the source toward its RGB inverse. su.u[0].x = amount (default 1).
+export function materialInvert(): Material {
+  const m = newMaterial("fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {\n  let c = textureSample(tex0, samp, uv);\n  return vec4<f32>(mix(c.rgb, 1.0 - c.rgb, su.u[0].x), c.a);\n}\n");
+  m.setUniformVec4(0, 1.0, 0.0, 0.0, 0.0);
+  return m;
+}
+
+// Per-cell noise dissolve. su.u[0].x = threshold (cells whose noise is
+// below it turn fully transparent), su.u[0].yzw = edge color shown on the
+// band just above the threshold, su.u[1].xy = noise grid resolution.
+// Defaults: threshold 0 (nothing dissolved), yellow edge, 64x64 grid.
+export function materialDissolve(): Material {
+  const m = newMaterial("fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {\n  let cell = floor(uv * su.u[1].xy);\n  let n = fract(sin(dot(cell, vec2<f32>(12.9898, 78.233))) * 43758.5453);\n  let c = textureSample(tex0, samp, uv);\n  if (n < su.u[0].x) { return vec4<f32>(0.0, 0.0, 0.0, 0.0); }\n  if (n < su.u[0].x + 0.08) { return vec4<f32>(su.u[0].y, su.u[0].z, su.u[0].w, c.a); }\n  return c;\n}\n");
+  m.setUniformVec4(0, 0.0, 1.0, 1.0, 0.0);
+  m.setUniformVec4(1, 64.0, 64.0, 0.0, 0.0);
+  return m;
 // --- Tiled map support (https://www.mapeditor.org, JSON map format) ---
 // Orthogonal maps with embedded or external tilesets. Tile layers may use
 // the JSON array encoding or uncompressed base64 encoding; compressed
