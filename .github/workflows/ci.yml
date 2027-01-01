@@ -58,6 +58,14 @@ jobs:
             --link eris_wgpu --link wgpu_native \
             -o "$RUNNER_TEMP/test_sprite_animation"
           LD_LIBRARY_PATH="$WGPU_PKG_DIR/prebuilt/linux-x86_64" "$RUNNER_TEMP/test_sprite_animation"
+      - name: Build and run tests/test_tiled.ers
+        run: |
+          "$ERIS_BIN" build "$GITHUB_WORKSPACE/tests/test_tiled.ers" --release \
+            -I "$WGPU_PKG_DIR/native" -I "$WGPU_PKG_DIR/native/vendor" \
+            -L "$WGPU_PKG_DIR/prebuilt/linux-x86_64" \
+            --link eris_wgpu --link wgpu_native \
+            -o "$RUNNER_TEMP/test_tiled"
+          LD_LIBRARY_PATH="$WGPU_PKG_DIR/prebuilt/linux-x86_64" "$RUNNER_TEMP/test_tiled"
 
       - name: Build and run examples/arcade_demo.ers
         run: |
